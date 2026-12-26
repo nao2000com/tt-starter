@@ -1,0 +1,32 @@
+{
+  "name": "tt-starter",
+  "build": { "dockerfile": "Dockerfile" },
+  "remoteUser": "vscode",
+  // Docker Engine inside the container, separate from the host's Docker.
+  // It makes the container privileged: guards against accidents, not against
+  // malicious code.
+  "features": {
+    "ghcr.io/devcontainers/features/docker-in-docker:4.1.4": {
+      "version": "29.10.2",
+      "moby": false
+    }
+  },
+  // Named volumes keep logins across container rebuilds. The names are fixed,
+  // so projects based on tt-starter share them on the same machine.
+  "mounts": [
+    "source=tt-starter-claude,target=/home/vscode/.claude,type=volume",
+    "source=tt-starter-gh,target=/home/vscode/.config/gh,type=volume"
+  ],
+  "containerEnv": {
+    // Store .claude.json inside the volume as well
+    "CLAUDE_CONFIG_DIR": "/home/vscode/.claude",
+    // Everyone uses the version pinned in the Dockerfile
+    "DISABLE_AUTOUPDATER": "1"
+  },
+  "postCreateCommand": "bash .devcontainer/post-create.sh",
+  "customizations": {
+    "vscode": {
+      "extensions": ["anthropic.claude-code", "golang.go"]
+    }
+  }
+}

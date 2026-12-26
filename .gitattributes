@@ -1,0 +1,3 @@
+# Keep LF so that scripts work in the container even when cloned on Windows
+* text=auto eol=lf
+*.cmd text eol=crlf
