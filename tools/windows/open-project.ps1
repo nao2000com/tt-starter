@@ -75,13 +75,20 @@ function Show-Message($text, $icon = 'Information') {
 function Confirm-Action($text) {
     [Windows.Forms.MessageBox]::Show($form, $text, $appTitle, 'YesNo', 'Question') -eq 'Yes'
 }
-function Show-InputDialog($title, $message, [string[]]$labels, $value = '') {
+function Show-InputDialog($title, $message, [string[]]$labels, $value = '', $choiceLabel = '', [string[]]$choices = @()) {
     $dialog = New-Object Windows.Forms.Form
     $dialog.Text = $title; $dialog.Font = $form.Font; $dialog.StartPosition = 'CenterParent'
     $dialog.FormBorderStyle = 'FixedDialog'; $dialog.MaximizeBox = $false; $dialog.MinimizeBox = $false
     $height = 24 + 22 * @($message -split "`n").Count
     [void](New-Control Label $dialog 16 12 428 $height $message)
     $y = $height + 16
+    # The chosen item is returned after the texts.
+    if ($choices) {
+        [void](New-Control Label $dialog 16 $y 428 22 $choiceLabel)
+        $list = New-Control ComboBox $dialog 16 ($y + 24) 428 28
+        $list.DropDownStyle = 'DropDownList'; $list.Items.AddRange($choices); $list.SelectedIndex = 0
+        $y += 62
+    }
     $boxes = foreach ($label in $labels) {
         [void](New-Control Label $dialog 16 $y 428 22 $label)
         New-Control TextBox $dialog 16 ($y + 24) 428 28
@@ -94,6 +101,7 @@ function Show-InputDialog($title, $message, [string[]]$labels, $value = '') {
     $dialog.ClientSize = New-Object Drawing.Size(460, ($y + 50))
     $result = $dialog.ShowDialog($form)
     $values = @($boxes | ForEach-Object { $_.Text.Trim() })
+    if ($choices) { $values += $list.SelectedItem }
     $dialog.Dispose()
     if ($result -eq 'OK') { , $values }
 }
@@ -418,21 +426,28 @@ function Add-RemoteProject($service) {
     if (Invoke-Action @('clone-project', $v[0], $service.ToLower())) { Add-Branch ($v[0] -split '/')[-1] $v[1] } else { Update-List }
 }
 function New-Project($service) {
-    $v = Show-InputDialog '新しく作る' "ひな形から、新しい $service リポジトリを作ります。`nすでにあるプロジェクトに参加する場合は「$service から選ぶ」を使ってください。" 'プロジェクト名（例: zabbix-monitor）', $branchLabel
+    $result = Invoke-Action @('owners', $service.ToLower())
+    if (-not $result) { return }
+    $owners = @(Get-Values $result 'owner')
+    $group = if ($service -eq 'GitLab') { 'グループ' } else { '組織' }
+    $which = if ($service -eq 'GitLab') { 'Maintainer 以上のグループ' } else { '作成できる組織' }
+    $v = Show-InputDialog '新しく作る' "ひな形から、新しい $service リポジトリを作ります。`nすでにあるプロジェクトに参加する場合は「$service から選ぶ」を使ってください。" 'プロジェクト名（例: zabbix-monitor）', $branchLabel -choiceLabel "作成先（自分のアカウントか、$which）" -choices $owners
     if (-not $v -or -not (Test-Name $v[0]) -or -not (Test-Name $v[1] -Branch)) { return }
     $found = Invoke-Action @('find', $v[0], $service.ToLower())
     if (-not $found) { return }
     if (Get-Value $found 'local') { Show-Message 'この名前のプロジェクトは、すでに PC にあります。' 'Warning'; return }
-    $name = "$(Get-Value $found 'owner')/$($v[0])"
+    $name = "$($v[2])/$($v[0])"
     $same = Get-Values $found 'same'
     if ($name -in $same) { Show-Message "$name は、すでに $service にあります。`n「$service から選ぶ」で追加してください。" 'Warning'; return }
-    $question = "$service に、自分だけが見られる（private）リポジトリ $name を新しく作ります。よいですか？"
+    $readers = if ($v[2] -eq $owners[0]) { '見られるのは、自分と、あとから招待した人だけです。' }
+        else { "$group $($v[2]) のメンバーも、${group}の設定に応じて見られます。" }
+    $question = "$service に、非公開（private）のリポジトリ $name を新しく作ります。`n$readers`n`nよいですか？"
     if ($same) {
         $question = "同じ名前のプロジェクトが、すでに $service にあります。`n`n$($same -join "`n")`n`n" +
-            "これに参加する場合は「いいえ」を押し、「$service から選ぶ」を使ってください。`n`nつながりのない別のリポジトリ $name を、新しく作りますか？"
+            "これに参加する場合は「いいえ」を押し、「$service から選ぶ」を使ってください。`n`nつながりのない別のリポジトリ $name を、非公開で新しく作りますか？`n$readers"
     }
     if (-not (Confirm-Action $question)) { return }
-    if (Invoke-Action @('create-project', $v[0], $service.ToLower())) { Add-Branch $v[0] $v[1] } else { Update-List }
+    if (Invoke-Action @('create-project', $v[0], $service.ToLower(), $v[2])) { Add-Branch $v[0] $v[1] } else { Update-List }
 }
 
 # Shows what would be lost. The name must be typed when anything exists only on this PC.

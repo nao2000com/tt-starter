@@ -16,7 +16,14 @@ echo "Tokotachi の初期ファイルを取得しています..."
 log="$(mktemp)"; trap 'rm -f "$log"' EXIT
 { tt scaffold --default --yes && tt scaffold project axsh-go-standard --default --yes &&
   tt prompt update --target claude; } </dev/null >"$log" 2>&1 ||
-  { tr '\r' '\n' <"$log" | grep -iE 'error|fail' | head -n 5; echo "Tokotachi の初期ファイルを取得できませんでした。"; exit 1; }
+  {
+    tr '\r' '\n' <"$log" | grep -iE 'error|fail' | head -n 5
+    if [ -z "${GITHUB_TOKEN:-}" ] && grep -qE 'HTTP (403|429)|rate limit' "$log"; then
+      echo "GitHub にログインしていないため、取得できる回数の上限に達しました（同じ回線の全員で合わせた回数です）。"
+      echo "GitHub にログインするか、1 時間ほど待ってから、もう一度実行してください。"
+    fi
+    echo "Tokotachi の初期ファイルを取得できませんでした。"; exit 1
+  }
 [ -f .claude/skills/create-specification/SKILL.md ] && [ -f .claude/rules/project-instructions.md ] ||
   { echo "Tokotachi のファイルがそろいませんでした。"; exit 1; }
 

@@ -24,6 +24,9 @@ if [ -f "$gitlab_file" ]; then { read -r gitlab; read -r gitlab_mode; } <"$gitla
 
 fail() { echo "$1"; exit 1; }
 
+# GitLab groups can be nested.
+repository_path='^[A-Za-z0-9_][A-Za-z0-9_.-]*(/[A-Za-z0-9_][A-Za-z0-9_.-]*)*$'
+
 check_names() {
   local segment='[a-z0-9][a-z0-9._-]*'
   [[ "$project" =~ ^$segment$ ]] || fail "使えないプロジェクト名です: $project"
@@ -90,7 +93,7 @@ project_service() {
   else echo other; fi
 }
 
-# Sets the owner, the name for which new projects are created.
+# Sets the owner, the name of the user.
 require_login() {
   local code=0
   case "$1" in
@@ -136,6 +139,25 @@ gitlab_repositories() {
           repository { blobs(paths: [".devcontainer/devcontainer.json"]) { nodes { path } } } } } }' |
     jq_tool -r '.data.projects.nodes[]
       | [.fullPath, if (.repository.blobs.nodes // [] | length) > 0 and (.archived | not) then "project" else "other" end] | @tsv'
+}
+
+# Prints the organizations or groups in which the user may create repositories.
+github_owners() {
+  tools "$image" gh api graphql --paginate -f query='
+    query($endCursor: String) { viewer { organizations(first: 100, after: $endCursor) {
+        pageInfo { hasNextPage endCursor } nodes { login viewerCanCreateRepositories } } } }' \
+    --jq '.data.viewer.organizations.nodes[] | select(.viewerCanCreateRepositories) | .login'
+}
+gitlab_owners() {
+  local creatable maintained
+  creatable="$(gitlab_api graphql --paginate -f query='
+    query($endCursor: String) { currentUser { groups(first: 100, after: $endCursor, permissionScope: CREATE_PROJECTS) {
+        pageInfo { hasNextPage endCursor } nodes { fullPath } } } }' |
+    jq_tool -r '.data.currentUser.groups.nodes[].fullPath')" || return 1
+  # By default GitLab lets developers create a project but rejects their first push to main,
+  # which would leave an empty repository behind. So offer only groups with the maintainer role (40).
+  maintained="$(gitlab_api --paginate 'groups?min_access_level=40&per_page=100' | jq_tool -r '.[].full_path')" || return 1
+  comm -12 <(sort -u <<<"$creatable") <(sort -u <<<"$maintained")
 }
 
 pull_main() {
@@ -311,15 +333,30 @@ case "$command" in
     if [ -e "$dir" ]; then echo "local=yes"; exit 0; fi
     prepare_image; require_login "$service"
     found="$("${service}_repositories")" || fail "リポジトリを調べられませんでした。"
-    echo "owner=$owner"
     while IFS=$'\t' read -r name _; do
       if [ "${name##*/}" = "$project" ]; then echo "same=$name"; fi
     done <<<"${found,,}"
     ;;
+  owners)
+    # The user comes first.
+    prepare_image; service="${project:-github}"; require_login "$service"
+    echo "owner=$owner"
+    found="$("${service}_owners")" || fail "作成先の組織やグループを調べられませんでした。"
+    while read -r name; do
+      if [[ "$name" =~ $repository_path ]]; then echo "owner=$name"; fi
+    done <<<"$found"
+    ;;
   create-project)
-    service="${branch:-github}"; branch=; check_names
+    # The fourth argument is the organization or group. The default is the user.
+    service="${branch:-github}"; branch=; check_names; target="${4:-}"
+    [ -z "$target" ] || [[ "$target" =~ $repository_path ]] || fail "使えない作成先です: $target"
     [ ! -e "$dir" ] || fail "$dir はすでにあります。"
     prepare_image; require_login "$service"
+    target="${target:-$owner}"; options=()
+    if [ "$service" = gitlab ] && [ "$target" != "$owner" ]; then
+      id="$(gitlab_api "groups/${target//\//%2F}?with_projects=false" | jq_tool -er .id)" || fail "グループが見つかりません: $target"
+      options=(-F "namespace_id=$id")
+    fi
     mkdir -p "$src"
     # Prepare everything first, so that a failure leaves nothing on GitHub or GitLab.
     final="$dir"; temporary="$(mktemp -d "$src/.new-XXXXXX")"; trap 'rm -rf "$temporary"' EXIT
@@ -336,12 +373,13 @@ case "$command" in
       rm -rf .git; git init -q -b main; git add -A
       git -c user.name="$1" -c user.email="$2" commit -q -m "Initial commit"' _ "$owner" "$email"
     if [ "$service" = gitlab ]; then
-      gitlab_api projects --method POST -f name="$project" -f path="$project" -f visibility=private >/dev/null ||
-        fail "GitLab にリポジトリを作れませんでした: $owner/$project"
-      url="$gitlab/$owner/$project"
+      gitlab_api projects --method POST -f name="$project" -f path="$project" -f visibility=private "${options[@]}" >/dev/null ||
+        fail "GitLab にリポジトリを作れませんでした: $target/$project"
+      url="$gitlab/$target/$project"
     else
-      tools "$image" gh repo create "$owner/$project" --private
-      url="https://github.com/$owner/$project"
+      tools "$image" gh repo create "$target/$project" --private ||
+        fail "GitHub にリポジトリを作れませんでした: $target/$project"
+      url="https://github.com/$target/$project"
     fi
     in_project git remote add origin "$url.git"
     mv "$dir" "$final"; dir="$final"

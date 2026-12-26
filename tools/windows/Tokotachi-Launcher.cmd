@@ -43,6 +43,9 @@ if [ -f "$gitlab_file" ]; then { read -r gitlab; read -r gitlab_mode; } <"$gitla
 
 fail() { echo "$1"; exit 1; }
 
+# GitLab groups can be nested.
+repository_path='^[A-Za-z0-9_][A-Za-z0-9_.-]*(/[A-Za-z0-9_][A-Za-z0-9_.-]*)*$'
+
 check_names() {
   local segment='[a-z0-9][a-z0-9._-]*'
   [[ "$project" =~ ^$segment$ ]] || fail "使えないプロジェクト名です: $project"
@@ -109,7 +112,7 @@ project_service() {
   else echo other; fi
 }
 
-# Sets the owner, the name for which new projects are created.
+# Sets the owner, the name of the user.
 require_login() {
   local code=0
   case "$1" in
@@ -155,6 +158,25 @@ gitlab_repositories() {
           repository { blobs(paths: [".devcontainer/devcontainer.json"]) { nodes { path } } } } } }' |
     jq_tool -r '.data.projects.nodes[]
       | [.fullPath, if (.repository.blobs.nodes // [] | length) > 0 and (.archived | not) then "project" else "other" end] | @tsv'
+}
+
+# Prints the organizations or groups in which the user may create repositories.
+github_owners() {
+  tools "$image" gh api graphql --paginate -f query='
+    query($endCursor: String) { viewer { organizations(first: 100, after: $endCursor) {
+        pageInfo { hasNextPage endCursor } nodes { login viewerCanCreateRepositories } } } }' \
+    --jq '.data.viewer.organizations.nodes[] | select(.viewerCanCreateRepositories) | .login'
+}
+gitlab_owners() {
+  local creatable maintained
+  creatable="$(gitlab_api graphql --paginate -f query='
+    query($endCursor: String) { currentUser { groups(first: 100, after: $endCursor, permissionScope: CREATE_PROJECTS) {
+        pageInfo { hasNextPage endCursor } nodes { fullPath } } } }' |
+    jq_tool -r '.data.currentUser.groups.nodes[].fullPath')" || return 1
+  # By default GitLab lets developers create a project but rejects their first push to main,
+  # which would leave an empty repository behind. So offer only groups with the maintainer role (40).
+  maintained="$(gitlab_api --paginate 'groups?min_access_level=40&per_page=100' | jq_tool -r '.[].full_path')" || return 1
+  comm -12 <(sort -u <<<"$creatable") <(sort -u <<<"$maintained")
 }
 
 pull_main() {
@@ -330,15 +352,30 @@ case "$command" in
     if [ -e "$dir" ]; then echo "local=yes"; exit 0; fi
     prepare_image; require_login "$service"
     found="$("${service}_repositories")" || fail "リポジトリを調べられませんでした。"
-    echo "owner=$owner"
     while IFS=$'\t' read -r name _; do
       if [ "${name##*/}" = "$project" ]; then echo "same=$name"; fi
     done <<<"${found,,}"
     ;;
+  owners)
+    # The user comes first.
+    prepare_image; service="${project:-github}"; require_login "$service"
+    echo "owner=$owner"
+    found="$("${service}_owners")" || fail "作成先の組織やグループを調べられませんでした。"
+    while read -r name; do
+      if [[ "$name" =~ $repository_path ]]; then echo "owner=$name"; fi
+    done <<<"$found"
+    ;;
   create-project)
-    service="${branch:-github}"; branch=; check_names
+    # The fourth argument is the organization or group. The default is the user.
+    service="${branch:-github}"; branch=; check_names; target="${4:-}"
+    [ -z "$target" ] || [[ "$target" =~ $repository_path ]] || fail "使えない作成先です: $target"
     [ ! -e "$dir" ] || fail "$dir はすでにあります。"
     prepare_image; require_login "$service"
+    target="${target:-$owner}"; options=()
+    if [ "$service" = gitlab ] && [ "$target" != "$owner" ]; then
+      id="$(gitlab_api "groups/${target//\//%2F}?with_projects=false" | jq_tool -er .id)" || fail "グループが見つかりません: $target"
+      options=(-F "namespace_id=$id")
+    fi
     mkdir -p "$src"
     # Prepare everything first, so that a failure leaves nothing on GitHub or GitLab.
     final="$dir"; temporary="$(mktemp -d "$src/.new-XXXXXX")"; trap 'rm -rf "$temporary"' EXIT
@@ -355,12 +392,13 @@ case "$command" in
       rm -rf .git; git init -q -b main; git add -A
       git -c user.name="$1" -c user.email="$2" commit -q -m "Initial commit"' _ "$owner" "$email"
     if [ "$service" = gitlab ]; then
-      gitlab_api projects --method POST -f name="$project" -f path="$project" -f visibility=private >/dev/null ||
-        fail "GitLab にリポジトリを作れませんでした: $owner/$project"
-      url="$gitlab/$owner/$project"
+      gitlab_api projects --method POST -f name="$project" -f path="$project" -f visibility=private "${options[@]}" >/dev/null ||
+        fail "GitLab にリポジトリを作れませんでした: $target/$project"
+      url="$gitlab/$target/$project"
     else
-      tools "$image" gh repo create "$owner/$project" --private
-      url="https://github.com/$owner/$project"
+      tools "$image" gh repo create "$target/$project" --private ||
+        fail "GitHub にリポジトリを作れませんでした: $target/$project"
+      url="https://github.com/$target/$project"
     fi
     in_project git remote add origin "$url.git"
     mv "$dir" "$final"; dir="$final"
@@ -620,13 +658,20 @@ function Show-Message($text, $icon = 'Information') {
 function Confirm-Action($text) {
     [Windows.Forms.MessageBox]::Show($form, $text, $appTitle, 'YesNo', 'Question') -eq 'Yes'
 }
-function Show-InputDialog($title, $message, [string[]]$labels, $value = '') {
+function Show-InputDialog($title, $message, [string[]]$labels, $value = '', $choiceLabel = '', [string[]]$choices = @()) {
     $dialog = New-Object Windows.Forms.Form
     $dialog.Text = $title; $dialog.Font = $form.Font; $dialog.StartPosition = 'CenterParent'
     $dialog.FormBorderStyle = 'FixedDialog'; $dialog.MaximizeBox = $false; $dialog.MinimizeBox = $false
     $height = 24 + 22 * @($message -split "`n").Count
     [void](New-Control Label $dialog 16 12 428 $height $message)
     $y = $height + 16
+    # The chosen item is returned after the texts.
+    if ($choices) {
+        [void](New-Control Label $dialog 16 $y 428 22 $choiceLabel)
+        $list = New-Control ComboBox $dialog 16 ($y + 24) 428 28
+        $list.DropDownStyle = 'DropDownList'; $list.Items.AddRange($choices); $list.SelectedIndex = 0
+        $y += 62
+    }
     $boxes = foreach ($label in $labels) {
         [void](New-Control Label $dialog 16 $y 428 22 $label)
         New-Control TextBox $dialog 16 ($y + 24) 428 28
@@ -639,6 +684,7 @@ function Show-InputDialog($title, $message, [string[]]$labels, $value = '') {
     $dialog.ClientSize = New-Object Drawing.Size(460, ($y + 50))
     $result = $dialog.ShowDialog($form)
     $values = @($boxes | ForEach-Object { $_.Text.Trim() })
+    if ($choices) { $values += $list.SelectedItem }
     $dialog.Dispose()
     if ($result -eq 'OK') { , $values }
 }
@@ -963,21 +1009,28 @@ function Add-RemoteProject($service) {
     if (Invoke-Action @('clone-project', $v[0], $service.ToLower())) { Add-Branch ($v[0] -split '/')[-1] $v[1] } else { Update-List }
 }
 function New-Project($service) {
-    $v = Show-InputDialog '新しく作る' "ひな形から、新しい $service リポジトリを作ります。`nすでにあるプロジェクトに参加する場合は「$service から選ぶ」を使ってください。" 'プロジェクト名（例: zabbix-monitor）', $branchLabel
+    $result = Invoke-Action @('owners', $service.ToLower())
+    if (-not $result) { return }
+    $owners = @(Get-Values $result 'owner')
+    $group = if ($service -eq 'GitLab') { 'グループ' } else { '組織' }
+    $which = if ($service -eq 'GitLab') { 'Maintainer 以上のグループ' } else { '作成できる組織' }
+    $v = Show-InputDialog '新しく作る' "ひな形から、新しい $service リポジトリを作ります。`nすでにあるプロジェクトに参加する場合は「$service から選ぶ」を使ってください。" 'プロジェクト名（例: zabbix-monitor）', $branchLabel -choiceLabel "作成先（自分のアカウントか、$which）" -choices $owners
     if (-not $v -or -not (Test-Name $v[0]) -or -not (Test-Name $v[1] -Branch)) { return }
     $found = Invoke-Action @('find', $v[0], $service.ToLower())
     if (-not $found) { return }
     if (Get-Value $found 'local') { Show-Message 'この名前のプロジェクトは、すでに PC にあります。' 'Warning'; return }
-    $name = "$(Get-Value $found 'owner')/$($v[0])"
+    $name = "$($v[2])/$($v[0])"
     $same = Get-Values $found 'same'
     if ($name -in $same) { Show-Message "$name は、すでに $service にあります。`n「$service から選ぶ」で追加してください。" 'Warning'; return }
-    $question = "$service に、自分だけが見られる（private）リポジトリ $name を新しく作ります。よいですか？"
+    $readers = if ($v[2] -eq $owners[0]) { '見られるのは、自分と、あとから招待した人だけです。' }
+        else { "$group $($v[2]) のメンバーも、${group}の設定に応じて見られます。" }
+    $question = "$service に、非公開（private）のリポジトリ $name を新しく作ります。`n$readers`n`nよいですか？"
     if ($same) {
         $question = "同じ名前のプロジェクトが、すでに $service にあります。`n`n$($same -join "`n")`n`n" +
-            "これに参加する場合は「いいえ」を押し、「$service から選ぶ」を使ってください。`n`nつながりのない別のリポジトリ $name を、新しく作りますか？"
+            "これに参加する場合は「いいえ」を押し、「$service から選ぶ」を使ってください。`n`nつながりのない別のリポジトリ $name を、非公開で新しく作りますか？`n$readers"
     }
     if (-not (Confirm-Action $question)) { return }
-    if (Invoke-Action @('create-project', $v[0], $service.ToLower())) { Add-Branch $v[0] $v[1] } else { Update-List }
+    if (Invoke-Action @('create-project', $v[0], $service.ToLower(), $v[2])) { Add-Branch $v[0] $v[1] } else { Update-List }
 }
 
 # Shows what would be lost. The name must be typed when anything exists only on this PC.
