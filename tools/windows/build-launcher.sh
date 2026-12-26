@@ -32,6 +32,7 @@ HEADER
       echo '$embeddedFiles = @{'
       embed manage-projects.sh manage-projects.sh
       embed Dockerfile ../../.devcontainer/Dockerfile
+      embed version.txt version.txt
       echo '}'
     else
       printf '%s\n' "$line"

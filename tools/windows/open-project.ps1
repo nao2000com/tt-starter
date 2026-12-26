@@ -16,6 +16,8 @@ if ($embeddedFiles.Count) {
         [IO.File]::WriteAllText((Join-Path $scriptDir $name), $embeddedFiles[$name].Replace("`r`n", "`n") + "`n")
     }
 }
+$version = [IO.File]::ReadAllText((Join-Path $scriptDir 'version.txt')).Trim()
+
 # Hands the certificates that were added to this PC, for example by a company, to the containers.
 # Public ones are left out because the containers have their own list.
 function Update-Certificates {
@@ -42,7 +44,7 @@ function New-Control($type, $parent, $x, $y, $w, $h, $text = '') {
 }
 
 $form = New-Object Windows.Forms.Form
-$form.Text = $appTitle; $form.ClientSize = '640,500'; $form.StartPosition = 'CenterScreen'
+$form.Text = "$appTitle $version"; $form.ClientSize = '640,500'; $form.StartPosition = 'CenterScreen'
 $form.FormBorderStyle = 'FixedSingle'; $form.MaximizeBox = $false
 $form.Font = New-Object Drawing.Font('Yu Gothic UI', 10)
 
@@ -68,6 +70,9 @@ $progress.Style = 'Marquee'; $progress.Visible = $false
 $setup = New-Control Button $form 160 450 168 32 'セットアップ確認'
 $shortcut = New-Control Button $form 334 450 186 32 'デスクトップに置く'
 $refresh = New-Control Button $form 526 450 98 32 '再読み込み'
+
+$newVersion = New-Control LinkLabel $form 16 492 608 24
+$newVersion.Visible = $false
 
 function Show-Message($text, $icon = 'Information') {
     [void][Windows.Forms.MessageBox]::Show($form, $text, $appTitle, 'OK', $icon)
@@ -512,6 +517,36 @@ function New-DesktopShortcut {
     Show-Message "デスクトップに「$appTitle」を作りました。"
 }
 
+# Looks for a newer launcher without blocking the window. Being offline is not an error.
+$versionUrl = "https://raw.githubusercontent.com/$templateRepo/main/tools/windows/version.txt"
+$versionTimer = New-Object Windows.Forms.Timer
+$versionTimer.Interval = 500
+function Start-VersionCheck {
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        $client = New-Object Net.WebClient
+        if ($client.Proxy) { $client.Proxy.Credentials = [Net.CredentialCache]::DefaultCredentials }
+        $script:versionTask = $client.DownloadStringTaskAsync($versionUrl)
+        $versionTimer.Start()
+    } catch { }
+}
+function Show-NewVersion {
+    if (-not $script:versionTask.IsCompleted) { return }
+    $versionTimer.Stop()
+    if ($script:versionTask.Status -ne 'RanToCompletion') { return }
+    $latest = $script:versionTask.Result.Trim()
+    if ($latest -notmatch '^\d+\.\d+\.\d+$' -or [version]$latest -le [version]$version) { return }
+    $newVersion.Text = "新しい版 $latest があります（今は $version）。ここを押すと、入れ替え方を表示します。"
+    $newVersion.Visible = $true
+    $form.ClientSize = '640,524'
+}
+function Get-NewVersion {
+    Show-Message ("ダウンロードのページと、今のランチャーがあるフォルダを開きます。`n`n1. ページの右上にあるダウンロードのボタンを押します。`n" +
+        "2. このランチャーを閉じます。`n3. ダウンロードしたファイルを、今のファイルに上書きします。`n`nプロジェクト、ログイン、設定はそのまま残ります。")
+    Start-Process "https://github.com/$templateRepo/blob/main/tools/windows/Tokotachi-Launcher.cmd"
+    if ($env:TT_LAUNCHER -and (Test-Path $env:TT_LAUNCHER)) { Start-Process explorer.exe "/select,`"$env:TT_LAUNCHER`"" }
+}
+
 # Shows commands that the user runs in a terminal, because they need administrator rights.
 function Show-Guide($title, $message, [string[]]$commands, $url, [switch]$Ubuntu) {
     $dialog = New-Object Windows.Forms.Form
@@ -710,8 +745,10 @@ $updateProject.Add_Click({ Update-Project })
 $openWeb.Add_Click({ Open-Web })
 $setup.Add_Click({ Show-Setup })
 $shortcut.Add_Click({ New-DesktopShortcut })
+$versionTimer.Add_Tick({ Show-NewVersion })
+$newVersion.Add_LinkClicked({ Get-NewVersion })
 $refresh.Add_Click({ Update-List; Remove-MergedBranches })
-$form.Add_Shown({ if (Get-Distro) { Update-List; Remove-MergedBranches } else { Update-Buttons; Show-Setup } })
+$form.Add_Shown({ Start-VersionCheck; if (Get-Distro) { Update-List; Remove-MergedBranches } else { Update-Buttons; Show-Setup } })
 $form.Add_FormClosing({ if ($script:busy) { $_.Cancel = $true; Show-Message '処理が終わるまでお待ちください。' } })
 $form.Add_FormClosed({ Stop-AiWait })
 

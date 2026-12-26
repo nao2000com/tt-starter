@@ -17,7 +17,7 @@
 4. 使う AI を選び、**VS Code で開く** を押します。初回は、コンテナを作るため数分かかります。
 5. 初めて Claude Code を使うときは、画面の案内に従って自分のアカウントでログインします。
 
-ほかの人には、このファイルだけを渡せます。
+ほかの人には、このファイルだけを渡せます。新しい版が出ると、ランチャーの下にお知らせが出ます。
 
 ### ランチャーの操作
 
@@ -74,7 +74,7 @@ VS Code で開いた Claude Code か Copilot に、次の順で入力します�
 ## tt-starter を変更する人へ
 
 - 各ツールの版は [.devcontainer/Dockerfile](.devcontainer/Dockerfile) の `ARG` と、[.devcontainer/devcontainer.json](.devcontainer/devcontainer.json) の `features` で固定しています。
-- ランチャーは `tools/windows/open-project.ps1` と `manage-projects.sh` を直し、`tools/windows/build-launcher.sh` で 1 ファイルに作り直します。Dockerfile を変えたときも作り直してください。
+- ランチャーは `tools/windows/open-project.ps1` と `manage-projects.sh` を直し、`tools/windows/build-launcher.sh` で 1 ファイルに作り直します。Dockerfile を変えたときも作り直してください。配るときは、先に `tools/windows/version.txt` の版を上げます。上げないと、お知らせが出ません。
 - tt-starter の変更は、作成済みのプロジェクトには自動で届きません。
 - 使う WSL は `-Distro <名前>` で、ひな形のリポジトリは WSL の環境変数 `TT_TEMPLATE` で変えられます。
 
