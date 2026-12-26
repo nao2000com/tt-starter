@@ -1,3 +1,4 @@
 # Keep LF so that scripts work in the container even when cloned on Windows
 * text=auto eol=lf
-*.cmd text eol=crlf
+# cmd.exe misreads LF files, so store CRLF as it is, also for direct downloads from GitHub
+*.cmd -text
