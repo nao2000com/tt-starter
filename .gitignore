@@ -15,3 +15,6 @@ shared/kdb/*/data/
 
 # Build output
 bin/
+
+# Certificates of this PC, written by the launcher
+windows-ca.crt

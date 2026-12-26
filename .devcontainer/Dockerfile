@@ -9,9 +9,21 @@ ARG TT_VERSION=0.10.1
 ARG GO_VERSION=1.27.5
 ARG NODE_VERSION=24.24.0
 ARG GH_VERSION=2.108.0
+ARG GLAB_VERSION=1.141.0
 ARG CLAUDE_CODE_VERSION=2.1.352
 
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+
+# Certificates that this Windows PC trusts in addition to the public ones, for example
+# of a company. The launcher creates the file; without it nothing is added.
+COPY windows-ca.cr[t] /tmp/windows-ca/
+RUN cd /usr/local/share/ca-certificates; \
+    if [ -f /tmp/windows-ca/windows-ca.crt ]; then \
+      awk '/BEGIN CERT/{n++} {print > ("windows-" n ".crt")}' /tmp/windows-ca/windows-ca.crt; \
+      update-ca-certificates; \
+    fi; rm -rf /tmp/windows-ca
+# Node.js and Claude Code do not use the system certificates by themselves
+ENV NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt
 
 # Mostly provided by the base image, but listed explicitly
 RUN apt-get update \
@@ -39,6 +51,13 @@ RUN f="gh_${GH_VERSION}_linux_$(dpkg --print-architecture).deb"; \
     curl -fsSL "${base}/gh_${GH_VERSION}_checksums.txt" | grep -F "  ${f}" | sha256sum -c -; \
     dpkg -i "${f}"; rm "${f}"
 
+# GitLab CLI (GitLab Releases)
+RUN f="glab_${GLAB_VERSION}_linux_$(dpkg --print-architecture).deb"; \
+    base="https://gitlab.com/gitlab-org/cli/-/releases/v${GLAB_VERSION}/downloads"; \
+    cd /tmp; curl -fsSLO "${base}/${f}"; \
+    curl -fsSL "${base}/checksums.txt" | grep -F "  ${f}" | sha256sum -c -; \
+    dpkg -i "${f}"; rm "${f}"
+
 # tt (GitHub Releases)
 RUN f="tt_linux_$(dpkg --print-architecture).tar.gz"; \
     base="https://github.com/axsh/tokotachi/releases/download/v${TT_VERSION}"; \
@@ -48,10 +67,14 @@ RUN f="tt_linux_$(dpkg --print-architecture).tar.gz"; \
     rm -rf /tmp/tt
 
 # Create the mount points first so that new named volumes are owned by vscode
-RUN install -d -o vscode -g vscode -m 0700 /home/vscode/.claude /home/vscode/.config /home/vscode/.config/gh
+RUN install -d -o vscode -g vscode -m 0700 /home/vscode/.claude /home/vscode/.config \
+      /home/vscode/.config/gh /home/vscode/.config/glab-cli
 
 # Let git reuse the gh login over HTTPS, even after the container is rebuilt
 RUN git config --system credential.https://github.com.helper '!/usr/bin/gh auth git-credential'
+# The launcher writes the settings for the GitLab of this PC into the login volume
+RUN git config --system include.path /home/vscode/.config/glab-cli/gitconfig
+ENV GLAB_CHECK_UPDATE=false GLAB_SEND_TELEMETRY=false
 
 ENV GOPATH=/home/vscode/go
 ENV PATH=/home/vscode/.local/bin:/home/vscode/go/bin:/usr/local/go/bin:${PATH}

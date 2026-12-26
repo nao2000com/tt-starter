@@ -15,7 +15,8 @@
   // so projects based on tt-starter share them on the same machine.
   "mounts": [
     "source=tt-starter-claude,target=/home/vscode/.claude,type=volume",
-    "source=tt-starter-gh,target=/home/vscode/.config/gh,type=volume"
+    "source=tt-starter-gh,target=/home/vscode/.config/gh,type=volume",
+    "source=tt-starter-glab,target=/home/vscode/.config/glab-cli,type=volume"
   ],
   "containerEnv": {
     // Store .claude.json inside the volume as well

@@ -19,7 +19,8 @@ $embeddedFiles = @{
     'manage-projects.sh' = @'
 #!/usr/bin/env bash
 # Backend of the Windows launcher. Runs in WSL and manages projects under ~/src.
-# Exit code 10 means that a GitHub login is required.
+# Exit codes: 10 = GitHub login required, 11 = certificate of GitLab not trusted,
+# 12 = GitLab login required.
 set -euo pipefail
 src="${TT_SRC_DIR:-$HOME/src}"
 template="${TT_TEMPLATE:-nao2000com/tt-starter}"
@@ -27,9 +28,18 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # The single-file launcher places the Dockerfile next to this script.
 dockerfile="$here/Dockerfile"
 [ -f "$dockerfile" ] || dockerfile="$here/../../.devcontainer/Dockerfile"
-image="tt-starter-tools:$(sha256sum "$dockerfile" | cut -c1-12)"
+# Written by the launcher when Windows trusts more than the public certificates.
+certificates="$here/windows-ca.crt"
+[ -s "$certificates" ] || certificates=
+image="tt-starter-tools:$(cat "$dockerfile" ${certificates:+"$certificates"} | sha256sum | cut -c1-12)"
 command="${1:-}"; project="${2:-}"; branch="${3:-}"
 dir="$src/$project"
+
+# The GitLab of this PC: the URL, and "insecure" on the second line when the user
+# decided to ignore certificate errors.
+gitlab_file="${XDG_CONFIG_HOME:-$HOME/.config}/tt-starter/gitlab"
+gitlab=; gitlab_mode=
+if [ -f "$gitlab_file" ]; then { read -r gitlab; read -r gitlab_mode; } <"$gitlab_file" || true; fi
 
 fail() { echo "$1"; exit 1; }
 
@@ -50,18 +60,76 @@ prepare_image() {
   docker info >/dev/null 2>&1 || fail "Docker を使えません。「セットアップ確認」を開いてください。"
   if ! docker image inspect "$image" >/dev/null 2>&1; then
     echo "道具のイメージを準備しています（初回は数分かかります）..."
-    docker build -q -t "$image" - <"$dockerfile" >/dev/null
+    local context log
+    context="$(mktemp -d)"; log="$context.log"
+    cp "$dockerfile" "$context/Dockerfile"
+    if [ -n "$certificates" ]; then cp "$certificates" "$context/"; fi
+    if ! docker build -t "$image" "$context" >"$log" 2>&1; then
+      tail -n 5 "$log"
+      if grep -qiE 'x509|certificate' "$log"; then
+        echo "証明書のエラーです。Ubuntu にも会社の証明書を入れて、Docker を再起動する必要があります。"
+      fi
+      rm -rf "$context" "$log"; fail "道具のイメージを作れませんでした。"
+    fi
+    rm -rf "$context" "$log"
   fi
 }
 
-tools() { docker run --rm -u vscode -v tt-starter-gh:/home/vscode/.config/gh "$@"; }
+# Gives the Dev Container the same certificates. Projects made before this was
+# supported have a Dockerfile that does not use the file.
+place_certificates() {
+  local target="$dir/.devcontainer/windows-ca.crt"
+  grep -q 'windows-ca' "$dir/.devcontainer/Dockerfile" 2>/dev/null || return 0
+  if [ -n "$certificates" ]; then cp "$certificates" "$target"; else rm -f "$target"; fi
+}
+
+tools() {
+  docker run --rm -u vscode -v tt-starter-gh:/home/vscode/.config/gh \
+    -v tt-starter-glab:/home/vscode/.config/glab-cli -e "TT_GITLAB=$gitlab" "$@"
+}
 # Worktrees record absolute paths, so use the same path as in the Dev Container.
 in_project() { tools -v "$dir:/workspaces/$project" -w "/workspaces/$project" "$image" "$@"; }
 
-require_login() {
-  tools "$image" gh auth status >/dev/null 2>&1 || { echo "GitHub へのログインが必要です。"; exit 10; }
-  owner="$(tools "$image" gh api user --jq .login)"
+gitlab_api() { tools "$image" timeout 60 glab api --hostname "${gitlab#*://}" "$@"; }
+
+# Returns 0 when GitLab answers, 11 when its certificate is not trusted, 1 otherwise.
+probe_gitlab() {
+  local code=0 options=(-sS -o /dev/null --max-time 15)
+  if [ "$gitlab_mode" = insecure ]; then options+=(-k); fi
+  tools "$image" curl "${options[@]}" "$gitlab/api/v4/version" 2>/dev/null || code=$?
+  case "$code" in 0) return 0;; 60) return 11;; *) return 1;; esac
 }
+
+# The service of the current project. Everything that is not the GitLab of this PC
+# and not on github.com cannot be used.
+project_service() {
+  local url; url="$(git -C "$dir" remote get-url origin 2>/dev/null || true)"
+  if [ -n "$gitlab" ] && [[ "$url" == "$gitlab"/* ]]; then echo gitlab
+  elif [[ "$url" =~ ^(https://|git@|ssh://git@)github\.com[:/] ]]; then echo github
+  else echo other; fi
+}
+
+# Sets the owner, the name for which new projects are created.
+require_login() {
+  local code=0
+  case "$1" in
+    github)
+      tools "$image" gh auth status >/dev/null 2>&1 || { echo "GitHub へのログインが必要です。"; exit 10; }
+      owner="$(tools "$image" gh api user --jq .login)";;
+    gitlab)
+      [ -n "$gitlab" ] || { echo "GitLab へのログインが必要です。"; exit 12; }
+      if owner="$(gitlab_api user 2>/dev/null | jq_tool -er .username)"; then return 0; fi
+      probe_gitlab || code=$?
+      case "$code" in
+        0) echo "GitLab へのログインが必要です。"; exit 12;;
+        11) echo "GitLab の証明書を確認できません: $gitlab"; exit 12;;
+        *) fail "GitLab に接続できません: $gitlab（ネットワークや VPN を確認してください）";;
+      esac;;
+    *) fail "このプロジェクトの保存先は、この PC に設定した GitHub や GitLab ではありません。";;
+  esac
+}
+# WSL may not have jq.
+jq_tool() { docker run --rm -i "$image" jq "$@"; }
 
 # Prints every repository that the user can access, including invited and organization
 # ones: owner/name, and "project" when it can be opened with this launcher.
@@ -76,6 +144,17 @@ github_repositories() {
           object(expression: "HEAD:.devcontainer/devcontainer.json") { id } } } } }' \
     --jq '.data.viewer.repositories.nodes[]
       | [.nameWithOwner, if .object != null and (.isTemplate or .isArchived | not) then "project" else "other" end] | @tsv'
+}
+
+# The same for GitLab. Paths can have more than two parts because groups can be nested.
+gitlab_repositories() {
+  gitlab_api graphql --paginate -f query='
+    query($endCursor: String) { projects(membership: true, first: 50, after: $endCursor, sort: "latest_activity_desc") {
+        pageInfo { hasNextPage endCursor }
+        nodes { fullPath archived
+          repository { blobs(paths: [".devcontainer/devcontainer.json"]) { nodes { path } } } } } }' |
+    jq_tool -r '.data.projects.nodes[]
+      | [.fullPath, if (.repository.blobs.nodes // [] | length) > 0 and (.archived | not) then "project" else "other" end] | @tsv'
 }
 
 pull_main() {
@@ -98,11 +177,27 @@ remove_containers() {
   done
 }
 
+# Runs inside the tools container. Prints the merged requests of a branch into main:
+# the head commit and the ref to fetch it from.
+merged_requests() {
+  local url path
+  url="$(git remote get-url origin)" || return 1
+  if [ -n "$TT_GITLAB" ] && [[ "$url" == "$TT_GITLAB"/* ]]; then
+    path="${url#"$TT_GITLAB"/}"; path="${path%.git}"
+    timeout 10 glab api --hostname "${TT_GITLAB#*://}" \
+      "projects/${path//\//%2F}/merge_requests?state=merged&target_branch=main&per_page=100&source_branch=${1//\//%2F}" |
+      jq -r '.[] | select(.source_project_id == .target_project_id) | "\(.sha) refs/merge-requests/\(.iid)/head"'
+  else
+    gh pr list --head "$1" --base main --state merged --json number,headRefOid,isCrossRepository \
+      --jq '.[] | select(.isCrossRepository | not) | "\(.headRefOid) refs/pull/\(.number)/head"'
+  fi
+}
+
 # Runs inside the tools container. Prints the branches that can be deleted without
 # losing work: the pull request into main is merged, it contains the local HEAD,
 # and nothing is uncommitted. Anything uncertain is left out.
 find_merged() {
-  local only="${1:-}" root tree branch head changes prs number oid ignored
+  local only="${1:-}" root tree branch head changes requests oid ref ignored
   for root in /workspaces/*/; do
     root="${root%/}"; cd "$root" || continue
     while read -r tree; do
@@ -113,26 +208,25 @@ find_merged() {
       [ "$(git -C "$tree" symbolic-ref --short -q HEAD)" = "$branch" ] || continue
       changes="$(git -C "$tree" status --porcelain)" && [ -z "$changes" ] || continue
       head="$(git -C "$tree" rev-parse HEAD)" || continue
-      prs="$(gh pr list --head "$branch" --base main --state merged --json number,headRefOid,isCrossRepository \
-        --jq '.[] | select(.isCrossRepository | not) | "\(.number) \(.headRefOid)"' </dev/null)" || continue
-      while read -r number oid; do
+      requests="$(set -o pipefail; merged_requests "$branch" </dev/null)" || continue
+      while read -r oid ref; do
         [ -n "$oid" ] || continue
         if [ "$head" != "$oid" ]; then
           # Others may have pushed to the pull request after this PC did.
-          git cat-file -e "$oid" 2>/dev/null || git fetch -q origin "refs/pull/$number/head" </dev/null || continue
+          git cat-file -e "$oid" 2>/dev/null || git fetch -q origin "$ref" </dev/null || continue
           git merge-base --is-ancestor "$head" "$oid" || continue
         fi
         ignored="$(git -C "$tree" -c core.quotePath=false status --porcelain --ignored | sed -n 's/^!! //p' | paste -sd '|')"
         printf 'merged\t%s\t%s\t%s\n' "${root##*/}" "$branch" "$ignored"
         break
-      done <<<"$prs"
+      done <<<"$requests"
     done < <(git worktree list --porcelain | sed -n 's/^worktree //p')
   done
 }
 
 case "$command" in
   list)
-    printf 'src\t%s\n' "$src"
+    printf 'src\t%s\ngitlab\t%s\n' "$src" "$gitlab"
     for path in "$src"/*/; do
       path="${path%/}"; name="${path##*/}"
       [ -d "$path/.git" ] && [ -f "$path/.devcontainer/devcontainer.json" ] || continue
@@ -169,81 +263,138 @@ case "$command" in
       exit 0
     fi
     echo "docker=ok"
+    echo "gitlab=$gitlab"
+    echo "gitlabmode=$gitlab_mode"
     docker image inspect "$image" >/dev/null 2>&1 || exit 0
-    tools "$image" gh auth status >/dev/null 2>&1 || { echo "login=no"; exit 0; }
-    echo "login=ok"
-    echo "user=$(tools "$image" gh api user --jq .login)"
-    if tools "$image" gh api "repos/$template" --silent >/dev/null 2>&1; then echo "template=ok"; else echo "template=no"; fi
+    if tools "$image" gh auth status >/dev/null 2>&1; then
+      echo "login=ok"
+      echo "user=$(tools "$image" gh api user --jq .login)"
+    else echo "login=no"; fi
+    if [ -n "$gitlab" ]; then
+      if result="$(require_login gitlab && echo "$owner")"; then echo "gitlabuser=$result"
+      else echo "gitlaberror=$result"; fi
+    fi
+    if tools -e GIT_TERMINAL_PROMPT=0 "$image" timeout 20 git ls-remote -q "https://github.com/$template.git" HEAD >/dev/null 2>&1
+    then echo "template=ok"; else echo "template=no"; fi
     ;;
   login)
     prepare_image
     tools -it "$image" gh auth login --hostname github.com --git-protocol https --web
     ;;
+  set-gitlab)
+    # Remembers the GitLab of this PC. The third argument "insecure" ignores
+    # certificate errors, only for this GitLab.
+    gitlab="${project%/}"; gitlab_mode="$branch"
+    [[ "$gitlab" =~ ^https?://[A-Za-z0-9.-]+(:[0-9]+)?$ ]] || fail "使えない URL です: $gitlab"
+    [[ "$gitlab_mode" =~ ^(insecure)?$ ]] || fail "不明な指定です: $gitlab_mode"
+    prepare_image
+    code=0; probe_gitlab || code=$?
+    if [ "$code" = 11 ]; then echo "GitLab の証明書を確認できません: $gitlab"; exit 11; fi
+    [ "$code" = 0 ] || fail "GitLab に接続できません: $gitlab（URL、ネットワーク、VPN を確認してください）"
+    tools "$image" bash -euc '
+      cd ~/.config/glab-cli; host="${TT_GITLAB#*://}"
+      printf "[credential \"%s\"]\n\thelper = !/usr/bin/glab auth git-credential\n" "$TT_GITLAB" >gitconfig
+      skip=false
+      if [ "$1" = insecure ]; then skip=true; printf "[http \"%s\"]\n\tsslVerify = false\n" "$TT_GITLAB" >>gitconfig; fi
+      glab config set skip_tls_verify "$skip" --host "$host"
+      glab config set api_protocol "${TT_GITLAB%%:*}" --host "$host"
+      glab config set git_protocol "${TT_GITLAB%%:*}" --host "$host"' _ "$gitlab_mode" >/dev/null ||
+      fail "GitLab の設定を保存できませんでした。"
+    mkdir -p "$(dirname "$gitlab_file")"
+    printf '%s\n%s\n' "$gitlab" "$gitlab_mode" >"$gitlab_file"
+    echo "GitLab を設定しました: $gitlab"
+    if user="$(require_login gitlab && echo "$owner")"; then echo "user=$user"; fi
+    ;;
+  login-gitlab)
+    # The token goes only from this console into the login volume.
+    [ -n "$gitlab" ] || fail "先に GitLab の URL を設定してください。"
+    prepare_image
+    echo "GitLab: $gitlab"
+    echo "ブラウザで作ったアクセストークンを貼り付けて、Enter を押してください（画面には表示されません）。"
+    read -rsp "トークン: " token; echo
+    if [ -n "$token" ] && printf '%s' "$token" | tools -i "$image" bash -c '
+        glab auth login --hostname "${TT_GITLAB#*://}" --api-protocol "${TT_GITLAB%%:*}" --git-protocol "${TT_GITLAB%%:*}" --stdin' >/dev/null 2>&1 &&
+      (require_login gitlab); then echo "ログインしました。"; sleep 2; exit 0; fi
+    read -rp "ログインできませんでした。Enter を押すと閉じます。" _; exit 1
+    ;;
   repositories)
-    prepare_image; require_login
-    found="$(github_repositories)" || fail "GitHub のリポジトリを調べられませんでした。"
+    prepare_image; service="${project:-github}"; require_login "$service"
+    found="$("${service}_repositories")" || fail "リポジトリを調べられませんでした。"
     while IFS=$'\t' read -r name kind; do
       if [ "$kind" = project ]; then echo "repository=$name"; fi
     done <<<"$found"
     ;;
   find)
     # Tells whether the name is already used on this PC or in a repository that the user can access.
-    check_names
+    service="${branch:-github}"; branch=; check_names
     if [ -e "$dir" ]; then echo "local=yes"; exit 0; fi
-    prepare_image; require_login
-    found="$(github_repositories)" || fail "GitHub のリポジトリを調べられませんでした。"
+    prepare_image; require_login "$service"
+    found="$("${service}_repositories")" || fail "リポジトリを調べられませんでした。"
     echo "owner=$owner"
     while IFS=$'\t' read -r name _; do
-      if [ "${name#*/}" = "$project" ]; then echo "same=$name"; fi
+      if [ "${name##*/}" = "$project" ]; then echo "same=$name"; fi
     done <<<"${found,,}"
     ;;
   create-project)
-    check_names
+    service="${branch:-github}"; branch=; check_names
     [ ! -e "$dir" ] || fail "$dir はすでにあります。"
-    prepare_image; require_login
+    prepare_image; require_login "$service"
     mkdir -p "$src"
-    # Prepare everything first, so that a failure leaves nothing on GitHub.
+    # Prepare everything first, so that a failure leaves nothing on GitHub or GitLab.
     final="$dir"; temporary="$(mktemp -d "$src/.new-XXXXXX")"; trap 'rm -rf "$temporary"' EXIT
     dir="$temporary/$project"
     tools -v "$temporary:/src" -w /src "$image" git clone -q --depth 1 "https://github.com/$template.git" "$project" ||
       fail "ひな形を取得できませんでした: $template"
-    in_project bash .devcontainer/setup-project.sh || fail "Tokotachi の初期ファイルを用意できませんでした。GitHub には何も作っていません。"
-    email="$(tools "$image" gh api user --jq '"\(.id)+\(.login)@users.noreply.github.com"')"
+    in_project bash .devcontainer/setup-project.sh || fail "Tokotachi の初期ファイルを用意できませんでした。リポジトリはまだ作っていません。"
+    if [ "$service" = gitlab ]; then
+      email="$(gitlab_api user | jq_tool -er '.commit_email // .email')"
+    else
+      email="$(tools "$image" gh api user --jq '"\(.id)+\(.login)@users.noreply.github.com"')"
+    fi
     in_project bash -euc '
       rm -rf .git; git init -q -b main; git add -A
       git -c user.name="$1" -c user.email="$2" commit -q -m "Initial commit"' _ "$owner" "$email"
-    tools "$image" gh repo create "$owner/$project" --private
-    in_project git remote add origin "https://github.com/$owner/$project.git"
+    if [ "$service" = gitlab ]; then
+      gitlab_api projects --method POST -f name="$project" -f path="$project" -f visibility=private >/dev/null ||
+        fail "GitLab にリポジトリを作れませんでした: $owner/$project"
+      url="$gitlab/$owner/$project"
+    else
+      tools "$image" gh repo create "$owner/$project" --private
+      url="https://github.com/$owner/$project"
+    fi
+    in_project git remote add origin "$url.git"
     mv "$dir" "$final"; dir="$final"
-    check_project
+    check_project; place_certificates
     in_project git push -q -u origin main ||
-      fail "GitHub への push に失敗しました。リポジトリと PC のフォルダは作成済みです: $dir"
+      fail "push に失敗しました。リポジトリと PC のフォルダは作成済みです: $dir"
     echo "プロジェクトを追加しました: $project"
     ;;
   clone-project)
-    # Takes owner/name.
-    repository="$project"; project="${repository#*/}"; dir="$src/$project"
-    [[ "$repository" =~ ^[A-Za-z0-9][A-Za-z0-9-]*/[^/]+$ ]] || fail "使えないリポジトリ名です: $repository"
+    # Takes owner/name, on GitLab also group/subgroup/name.
+    repository="$project"; project="${repository##*/}"; dir="$src/$project"
+    service="${branch:-github}"; branch=
+    [[ "$repository" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*(/[A-Za-z0-9_][A-Za-z0-9_.-]*)+$ ]] || fail "使えないリポジトリ名です: $repository"
     check_names
     [ ! -e "$dir" ] || fail "$dir はすでにあります。"
-    prepare_image; require_login
+    prepare_image; require_login "$service"
     mkdir -p "$src"
-    tools -v "$src:/src" -w /src "$image" gh repo clone "$repository"
-    check_project
+    if [ "$service" = gitlab ]; then url="$gitlab/$repository"; else url="https://github.com/$repository"; fi
+    tools -v "$src:/src" -w /src "$image" git clone "$url.git" "$project"
+    check_project; place_certificates
     echo "プロジェクトを追加しました: $project"
     ;;
   add-branch)
     check_names branch; check_project
     [ ! -e "$dir/work/$branch/.git" ] || fail "ブランチはすでにあります: $branch"
-    prepare_image; require_login
-    pull_main
+    prepare_image; require_login "$(project_service)"
+    pull_main; place_certificates
     in_project bash -euc '
       tt create "$1"
       test -e "work/$1/.git"' _ "$branch"
     echo "ブランチを追加しました: $branch"
     ;;
   merged)
-    # Only informs, so it stays silent when Docker, the image or GitHub is not available.
+    # Only informs, so it stays silent when Docker, the image, GitHub or GitLab is not available.
     docker image inspect "$image" >/dev/null 2>&1 || exit 0
     mounts=()
     for path in "$src"/*/work/; do
@@ -252,12 +403,12 @@ case "$command" in
       mounts+=(-v "$path:/workspaces/${path##*/}")
     done
     [ "${#mounts[@]}" -gt 0 ] || exit 0
-    tools "${mounts[@]}" "$image" timeout 30 bash -c "$(declare -f find_merged); find_merged" 2>/dev/null || true
+    tools "${mounts[@]}" "$image" timeout 30 bash -c "$(declare -f merged_requests find_merged); find_merged" 2>/dev/null || true
     ;;
   delete-merged)
     # Checks again because the branch may have changed after it was listed.
     check_names branch; check_project; prepare_image
-    found="$(in_project bash -c "$(declare -f find_merged)"'; find_merged "$1"' _ "$branch")"
+    found="$(in_project bash -c "$(declare -f merged_requests find_merged)"'; find_merged "$1"' _ "$branch")"
     [ -n "$found" ] || fail "状態が変わったか、確認できないため、削除しませんでした: $branch"
     in_project bash -euc 'tt delete "$1" --force --yes; test ! -e "work/$1"' _ "$branch"
     echo "マージ済みのブランチを片付けました: $project / $branch"
@@ -265,8 +416,8 @@ case "$command" in
   update-project)
     # Pulls main, then removes the container so that VS Code creates a new one.
     # Nothing is removed when the pull fails. Files and volumes are kept.
-    check_names; check_project; prepare_image; require_login
-    pull_main
+    check_names; check_project; prepare_image; require_login "$(project_service)"
+    pull_main; place_certificates
     remove_containers >/dev/null
     echo "main を取り込み、古いコンテナを消しました: $project"
     ;;
@@ -303,7 +454,7 @@ case "$command" in
     ;;
   delete-project)
     # Deletes only the local folder, its containers and the Docker data inside them.
-    # GitHub and the shared login volumes are left untouched.
+    # GitHub, GitLab and the shared login volumes are left untouched.
     check_names; check_project
     volumes="$(remove_containers)"
     for volume in $(grep -E '^dind-var-lib-(docker|containerd)-' <<<"$volumes" | sort -u); do
@@ -327,9 +478,21 @@ ARG TT_VERSION=0.10.1
 ARG GO_VERSION=1.27.5
 ARG NODE_VERSION=24.24.0
 ARG GH_VERSION=2.108.0
+ARG GLAB_VERSION=1.141.0
 ARG CLAUDE_CODE_VERSION=2.1.352
 
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+
+# Certificates that this Windows PC trusts in addition to the public ones, for example
+# of a company. The launcher creates the file; without it nothing is added.
+COPY windows-ca.cr[t] /tmp/windows-ca/
+RUN cd /usr/local/share/ca-certificates; \
+    if [ -f /tmp/windows-ca/windows-ca.crt ]; then \
+      awk '/BEGIN CERT/{n++} {print > ("windows-" n ".crt")}' /tmp/windows-ca/windows-ca.crt; \
+      update-ca-certificates; \
+    fi; rm -rf /tmp/windows-ca
+# Node.js and Claude Code do not use the system certificates by themselves
+ENV NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt
 
 # Mostly provided by the base image, but listed explicitly
 RUN apt-get update \
@@ -357,6 +520,13 @@ RUN f="gh_${GH_VERSION}_linux_$(dpkg --print-architecture).deb"; \
     curl -fsSL "${base}/gh_${GH_VERSION}_checksums.txt" | grep -F "  ${f}" | sha256sum -c -; \
     dpkg -i "${f}"; rm "${f}"
 
+# GitLab CLI (GitLab Releases)
+RUN f="glab_${GLAB_VERSION}_linux_$(dpkg --print-architecture).deb"; \
+    base="https://gitlab.com/gitlab-org/cli/-/releases/v${GLAB_VERSION}/downloads"; \
+    cd /tmp; curl -fsSLO "${base}/${f}"; \
+    curl -fsSL "${base}/checksums.txt" | grep -F "  ${f}" | sha256sum -c -; \
+    dpkg -i "${f}"; rm "${f}"
+
 # tt (GitHub Releases)
 RUN f="tt_linux_$(dpkg --print-architecture).tar.gz"; \
     base="https://github.com/axsh/tokotachi/releases/download/v${TT_VERSION}"; \
@@ -366,10 +536,14 @@ RUN f="tt_linux_$(dpkg --print-architecture).tar.gz"; \
     rm -rf /tmp/tt
 
 # Create the mount points first so that new named volumes are owned by vscode
-RUN install -d -o vscode -g vscode -m 0700 /home/vscode/.claude /home/vscode/.config /home/vscode/.config/gh
+RUN install -d -o vscode -g vscode -m 0700 /home/vscode/.claude /home/vscode/.config \
+      /home/vscode/.config/gh /home/vscode/.config/glab-cli
 
 # Let git reuse the gh login over HTTPS, even after the container is rebuilt
 RUN git config --system credential.https://github.com.helper '!/usr/bin/gh auth git-credential'
+# The launcher writes the settings for the GitLab of this PC into the login volume
+RUN git config --system include.path /home/vscode/.config/glab-cli/gitconfig
+ENV GLAB_CHECK_UPDATE=false GLAB_SEND_TELEMETRY=false
 
 ENV GOPATH=/home/vscode/go
 ENV PATH=/home/vscode/.local/bin:/home/vscode/go/bin:/usr/local/go/bin:${PATH}
@@ -387,7 +561,24 @@ if ($embeddedFiles.Count) {
         [IO.File]::WriteAllText((Join-Path $scriptDir $name), $embeddedFiles[$name].Replace("`r`n", "`n") + "`n")
     }
 }
-$script:items = @(); $script:merged = @(); $script:srcDir = ''; $script:busy = $false
+# Hands the certificates that were added to this PC, for example by a company, to the containers.
+# Public ones are left out because the containers have their own list.
+function Update-Certificates {
+    $public = @(Get-ChildItem Cert:\LocalMachine\AuthRoot | ForEach-Object Thumbprint)
+    $added = @(Get-ChildItem Cert:\LocalMachine\Root, Cert:\CurrentUser\Root | Sort-Object Thumbprint -Unique | Where-Object {
+        $usages = @($_.EnhancedKeyUsageList | ForEach-Object ObjectId)
+        $_.Thumbprint -notin $public -and $_.NotAfter -gt (Get-Date) -and
+        $_.Subject -notmatch 'Microsoft|VeriSign|Symantec|COMODO|DigiCert|Thawte|Code (Signing|Verification)|CN=localhost' -and
+        (-not $usages -or '1.3.6.1.5.5.7.3.1' -in $usages)
+    })
+    $text = -join ($added | ForEach-Object {
+        "-----BEGIN CERTIFICATE-----`n" + ([Convert]::ToBase64String($_.RawData, 'InsertLineBreaks') -replace "`r", '') + "`n-----END CERTIFICATE-----`n"
+    })
+    $file = Join-Path $scriptDir 'windows-ca.crt'
+    if ($text) { [IO.File]::WriteAllText($file, $text) } elseif (Test-Path $file) { Remove-Item $file }
+}
+Update-Certificates
+$script:items = @(); $script:merged = @(); $script:srcDir = ''; $script:gitlab = ''; $script:busy = $false
 
 function New-Control($type, $parent, $x, $y, $w, $h, $text = '') {
     $c = New-Object "Windows.Forms.$type"
@@ -406,7 +597,7 @@ $projectList = New-Control ListBox $form 16 36 290 200
 $branchList = New-Control ListBox $form 334 36 290 200
 $addProject = New-Control Button $form 16 244 66 32 '追加...'
 $deleteProject = New-Control Button $form 88 244 142 32 'プロジェクトを削除'
-$openGitHub = New-Control Button $form 236 244 70 32 'GitHub'
+$openWeb = New-Control Button $form 236 244 70 32 'GitHub'
 $addBranch = New-Control Button $form 334 244 142 32 '追加...'
 $deleteBranch = New-Control Button $form 482 244 142 32 'ブランチを削除'
 $open = New-Control Button $form 16 292 290 44 'VS Code で開く'
@@ -429,7 +620,7 @@ function Show-Message($text, $icon = 'Information') {
 function Confirm-Action($text) {
     [Windows.Forms.MessageBox]::Show($form, $text, $appTitle, 'YesNo', 'Question') -eq 'Yes'
 }
-function Show-InputDialog($title, $message, [string[]]$labels) {
+function Show-InputDialog($title, $message, [string[]]$labels, $value = '') {
     $dialog = New-Object Windows.Forms.Form
     $dialog.Text = $title; $dialog.Font = $form.Font; $dialog.StartPosition = 'CenterParent'
     $dialog.FormBorderStyle = 'FixedDialog'; $dialog.MaximizeBox = $false; $dialog.MinimizeBox = $false
@@ -441,6 +632,7 @@ function Show-InputDialog($title, $message, [string[]]$labels) {
         New-Control TextBox $dialog 16 ($y + 24) 428 28
         $y += 62
     }
+    @($boxes)[0].Text = $value
     $ok = New-Control Button $dialog 254 ($y + 4) 90 32 'OK'; $ok.DialogResult = 'OK'
     $cancel = New-Control Button $dialog 354 ($y + 4) 90 32 'キャンセル'; $cancel.DialogResult = 'Cancel'
     $dialog.AcceptButton = $ok; $dialog.CancelButton = $cancel
@@ -460,8 +652,9 @@ function Set-Busy([bool]$busy) {
 function Update-Buttons {
     $hasProject = -not $script:busy -and $null -ne $projectList.SelectedItem
     $hasBranch = $hasProject -and $null -ne $branchList.SelectedItem
-    foreach ($c in $deleteProject, $openGitHub, $addBranch, $updateProject) { $c.Enabled = $hasProject }
+    foreach ($c in $deleteProject, $openWeb, $addBranch, $updateProject) { $c.Enabled = $hasProject }
     foreach ($c in $deleteBranch, $open) { $c.Enabled = $hasBranch }
+    $openWeb.Text = Get-Service $projectList.SelectedItem
 }
 
 # Reads the registry because wsl.exe may offer an installation when WSL is missing.
@@ -521,11 +714,38 @@ function Start-GitHubLogin {
     Show-Message "次に開く黒い画面のコードを https://github.com/login/device に入力してください。`n初回は、コードが出るまで数分かかることがあります。"
     Invoke-Visible 'wsl.exe' "-d $script:distroName --cd `"$scriptDir`" -- bash ./manage-projects.sh login"
 }
-# Same as Invoke-Backend, but asks for a GitHub login when needed and reports failures.
+# Asks for the GitLab of this PC and an access token. Running it again also checks the
+# certificate again, so a decision to ignore errors can be taken back.
+function Start-GitLabLogin {
+    $v = Show-InputDialog 'GitLab の設定' "使う GitLab の URL を入力してください。`nこの PC だけに保存します。" 'URL（例: https://gitlab.example.com）' $script:gitlab
+    if (-not $v) { return }
+    $url = $v[0].TrimEnd('/')
+    if ($url -notmatch '^https?://[A-Za-z0-9.-]+(:\d+)?$') {
+        Show-Message "使えない URL です: $url`n`nhttps:// から始まる、サーバーの場所だけを入力してください。" 'Warning'; return
+    }
+    $result = Invoke-Backend @('set-gitlab', $url)
+    if ($result.Code -eq 11) {
+        $text = "$url の証明書を確認できませんでした。`nWindows に入っている会社の証明書も使いましたが、一致しません。`n`n" +
+            "【注意】エラーを無視すると、通信の途中で別のサーバーになりすまされても気づけず、トークンやコードを盗まれるおそれがあります。" +
+            "社内ネットワークなど、信頼できる場所だけで使ってください。`n`n" +
+            "無視するのは、この PC の、この GitLab との通信だけです。「セットアップ確認」の GitLab の設定をやり直すと、元に戻せます。`n`n証明書のエラーを無視しますか？"
+        if ([Windows.Forms.MessageBox]::Show($form, $text, $appTitle, 'YesNo', 'Warning', 'Button2') -ne 'Yes') { return }
+        $result = Invoke-Backend @('set-gitlab', $url, 'insecure')
+    }
+    if ($result.Code -ne 0) { Show-Message ("GitLab を設定できませんでした。`n`n" + (($result.Lines | Select-Object -Last 6) -join "`n")) 'Error'; return }
+    $script:gitlab = $url
+    $user = Get-Value $result 'user'
+    if ($user -and -not (Confirm-Action "$user でログイン済みです。別のトークンでログインし直しますか？")) { return }
+    Show-Message ("アクセストークンを作るページを開きます。`n`n1. 有効期限を決めて、トークンを作ります（権限は api と write_repository）。`n2. 表示されたトークンをコピーします。`n" +
+        "3. 黒い画面に貼り付けて、Enter を押します。`n`nトークンはパスワードと同じです。チャットやファイルに書かないでください。")
+    Start-Process "$url/-/user_settings/personal_access_tokens?name=tokotachi-launcher&scopes=api,write_repository"
+    Invoke-Visible 'wsl.exe' "-d $script:distroName --cd `"$scriptDir`" -- bash ./manage-projects.sh login-gitlab"
+}
+# Same as Invoke-Backend, but asks for a login when needed and reports failures.
 function Invoke-Action([string[]]$arguments) {
     $result = Invoke-Backend $arguments
-    if ($result.Code -eq 10) {
-        Start-GitHubLogin
+    if ($result.Code -in 10, 12) {
+        if ($result.Code -eq 10) { Start-GitHubLogin } else { Start-GitLabLogin }
         $result = Invoke-Backend $arguments
     }
     if ($result.Code -ne 0) {
@@ -538,6 +758,10 @@ function Get-Value($result, $key) {
     ($result.Lines | Where-Object { $_ -like "$key=*" } | Select-Object -First 1) -replace "^$key=", ''
 }
 
+function Get-Service($project) {
+    $url = "$(($script:items | Where-Object { $_.Kind -eq 'project' -and $_.Project -eq $project }).Value)"
+    if ($script:gitlab -and $url.StartsWith("$script:gitlab/")) { 'GitLab' } else { 'GitHub' }
+}
 function Update-List($project, $branch) {
     if (-not $project) { $project = $projectList.SelectedItem }
     $result = Invoke-Backend @('list') -Quiet
@@ -546,6 +770,7 @@ function Update-List($project, $branch) {
         $f = $_ -split "`t"; [pscustomobject]@{ Kind = $f[0]; Project = $f[1]; Value = $f[2] }
     })
     $script:srcDir = ($script:items | Where-Object Kind -eq 'src').Project
+    $script:gitlab = "$(($script:items | Where-Object Kind -eq 'gitlab').Project)"
     $existing = @($script:items | Where-Object Kind -eq 'branch' | ForEach-Object { "$($_.Project)/$($_.Value)" })
     $script:merged = @($script:merged | Where-Object { $_ -in $existing })
     $projectList.Items.Clear(); $branchList.Items.Clear()
@@ -583,7 +808,7 @@ function Remove-MergedBranches {
         }
     }
     if ($found.Count -gt 10) { $text += "`n・ほか $($found.Count - 10) つ" }
-    $text += "`n`n内容は main に入っています。GitHub 側は変わりません。`n先に、これらを開いている VS Code を閉じてください。"
+    $text += "`n`n内容は main に入っています。GitHub や GitLab 側は変わりません。`n先に、これらを開いている VS Code を閉じてください。"
     if (-not (Confirm-Action $text)) { return }
     foreach ($m in $found) { [void](Invoke-Action @('delete-merged', $m.Project, $m.Branch)) }
     Update-List
@@ -717,40 +942,42 @@ $branchLabel = '最初のブランチ名（例: zabbix-design）'
 function Get-Values($result, $key) {
     @($result.Lines | Where-Object { $_ -like "$key=*" } | ForEach-Object { $_.Substring($key.Length + 1) })
 }
-# Joins a project that already exists on GitHub, including the ones the user was invited to.
-function Add-GitHubProject {
-    $log.AppendText("GitHub のプロジェクトを調べています...`r`n")
-    $result = Invoke-Action @('repositories')
+# Joins a project that already exists on GitHub or GitLab, including the ones the user was invited to.
+function Add-RemoteProject($service) {
+    $log.AppendText("$service のプロジェクトを調べています...`r`n")
+    $result = Invoke-Action @('repositories', $service.ToLower())
     if (-not $result) { return }
-    $local = @($script:items | Where-Object Kind -eq 'project' | ForEach-Object { $_.Value -replace '^https://github\.com/', '' })
+    $base = if ($service -eq 'GitLab') { "$script:gitlab/" } else { 'https://github.com/' }
+    $local = @($script:items | Where-Object { $_.Kind -eq 'project' -and "$($_.Value)".StartsWith($base) } | ForEach-Object { $_.Value.Substring($base.Length) })
     $all = @(Get-Values $result 'repository')
     $choices = @($all | Where-Object { $_ -notin $local })
     if (-not $choices) {
-        $text = 'GitHub に、追加できるプロジェクトが見つかりませんでした。'
-        if ($all) { $text = "GitHub にあるプロジェクト（$($all.Count) 件）は、すべてこの PC に追加済みです。" }
-        Show-Message "$text`n`nほかの人のプロジェクトに参加するには、GitHub で招待してもらい、届いた招待を承認してから、もう一度開いてください。"
+        $text = "$service に、追加できるプロジェクトが見つかりませんでした。"
+        if ($all) { $text = "$service にあるプロジェクト（$($all.Count) 件）は、すべてこの PC に追加済みです。" }
+        $how = if ($service -eq 'GitLab') { 'GitLab でメンバーに追加してもらってから' } else { 'GitHub で招待してもらい、届いた招待を承認してから' }
+        Show-Message "$text`n`nほかの人のプロジェクトに参加するには、$how、もう一度開いてください。"
         return
     }
-    $v = Show-SelectDialog 'GitHub から選ぶ' 'この PC に追加するプロジェクト' $choices $branchLabel
+    $v = Show-SelectDialog "$service から選ぶ" 'この PC に追加するプロジェクト' $choices $branchLabel
     if (-not $v -or -not (Test-Name $v[1] -Branch)) { return }
-    if (Invoke-Action @('clone-project', $v[0])) { Add-Branch ($v[0] -split '/')[1] $v[1] } else { Update-List }
+    if (Invoke-Action @('clone-project', $v[0], $service.ToLower())) { Add-Branch ($v[0] -split '/')[-1] $v[1] } else { Update-List }
 }
-function New-Project {
-    $v = Show-InputDialog '新しく作る' "ひな形から、新しい GitHub リポジトリを作ります。`nすでにあるプロジェクトに参加する場合は「GitHub から選ぶ」を使ってください。" 'プロジェクト名（例: zabbix-monitor）', $branchLabel
+function New-Project($service) {
+    $v = Show-InputDialog '新しく作る' "ひな形から、新しい $service リポジトリを作ります。`nすでにあるプロジェクトに参加する場合は「$service から選ぶ」を使ってください。" 'プロジェクト名（例: zabbix-monitor）', $branchLabel
     if (-not $v -or -not (Test-Name $v[0]) -or -not (Test-Name $v[1] -Branch)) { return }
-    $found = Invoke-Action @('find', $v[0])
+    $found = Invoke-Action @('find', $v[0], $service.ToLower())
     if (-not $found) { return }
     if (Get-Value $found 'local') { Show-Message 'この名前のプロジェクトは、すでに PC にあります。' 'Warning'; return }
     $name = "$(Get-Value $found 'owner')/$($v[0])"
     $same = Get-Values $found 'same'
-    if ($name -in $same) { Show-Message "$name は、すでに GitHub にあります。`n「GitHub から選ぶ」で追加してください。" 'Warning'; return }
-    $question = "GitHub に private リポジトリ $name を新しく作ります。よいですか？"
+    if ($name -in $same) { Show-Message "$name は、すでに $service にあります。`n「$service から選ぶ」で追加してください。" 'Warning'; return }
+    $question = "$service に、自分だけが見られる（private）リポジトリ $name を新しく作ります。よいですか？"
     if ($same) {
-        $question = "同じ名前のプロジェクトが、すでに GitHub にあります。`n`n$($same -join "`n")`n`n" +
-            "これに参加する場合は「いいえ」を押し、「GitHub から選ぶ」を使ってください。`n`nつながりのない別のリポジトリ $name を、新しく作りますか？"
+        $question = "同じ名前のプロジェクトが、すでに $service にあります。`n`n$($same -join "`n")`n`n" +
+            "これに参加する場合は「いいえ」を押し、「$service から選ぶ」を使ってください。`n`nつながりのない別のリポジトリ $name を、新しく作りますか？"
     }
     if (-not (Confirm-Action $question)) { return }
-    if (Invoke-Action @('create-project', $v[0])) { Add-Branch $v[0] $v[1] } else { Update-List }
+    if (Invoke-Action @('create-project', $v[0], $service.ToLower())) { Add-Branch $v[0] $v[1] } else { Update-List }
 }
 
 # Shows what would be lost. The name must be typed when anything exists only on this PC.
@@ -759,7 +986,7 @@ function Confirm-Delete($name, $check, $summary, [switch]$AlwaysType) {
     $risky = ($dirty + $unpushed + $stash) -gt 0
     $text = "$summary`n先に、この作業を開いている VS Code を閉じてください。`n"
     if ($risky) {
-        $text += "`n【注意】GitHub にない次の作業は、元に戻せません。`n・コミットしていないファイル: $dirty 件`n・push していないコミット: $unpushed 件"
+        $text += "`n【注意】この PC にしかない次の作業は、元に戻せません。`n・コミットしていないファイル: $dirty 件`n・push していないコミット: $unpushed 件"
         if ($stash) { $text += "`n・stash: $stash 件" }
     } else { $text += "`nコミットと push が済んでいない作業は、見つかりませんでした。" }
     if (-not $risky -and -not $AlwaysType) { return Confirm-Action "$text`n`n削除しますか？" }
@@ -771,21 +998,21 @@ function Confirm-Delete($name, $check, $summary, [switch]$AlwaysType) {
 function Remove-Branch {
     $p = $projectList.SelectedItem; $b = $branchList.SelectedItem
     $check = Invoke-Action @('check-branch', $p, $b)
-    if ($check -and (Confirm-Delete $b $check "$p のブランチ $b と作業フォルダを、PC から削除します。`nGitHub に push 済みのブランチは残ります。")) {
+    if ($check -and (Confirm-Delete $b $check "$p のブランチ $b と作業フォルダを、PC から削除します。`n$(Get-Service $p) に push 済みのブランチは残ります。")) {
         [void](Invoke-Action @('delete-branch', $p, $b)); Update-List $p
     }
 }
 function Remove-Project {
     $p = $projectList.SelectedItem
     $check = Invoke-Action @('check-project', $p)
-    if ($check -and (Confirm-Delete $p $check "$p のフォルダ、全ブランチ、コンテナを、PC から削除します。`n.env など git の対象外のファイルも消えます。`nGitHub のリポジトリは残ります。" -AlwaysType)) {
+    if ($check -and (Confirm-Delete $p $check "$p のフォルダ、全ブランチ、コンテナを、PC から削除します。`n.env など git の対象外のファイルも消えます。`n$(Get-Service $p) のリポジトリは残ります。" -AlwaysType)) {
         [void](Invoke-Action @('delete-project', $p)); Update-List
     }
 }
 # Pulls main and recreates the container with the latest settings.
 function Update-Project {
     $p = $projectList.SelectedItem; $b = $branchList.SelectedItem
-    $text = "$p の開発環境を最新にします。`n`n・GitHub の main を取り込みます`n・コンテナを作り直します`n`n" +
+    $text = "$p の開発環境を最新にします。`n`n・$(Get-Service $p) の main を取り込みます`n・コンテナを作り直します`n`n" +
         "先に、$p を開いている VS Code をすべて閉じてください。動作中の Claude Code やターミナルは終了します。`n`n" +
         "ファイル、ブランチ、ログイン、コンテナ内の Docker のデータは残ります。コンテナに手作業で追加したツールは消えます。`n`n更新しますか？"
     if (-not (Confirm-Action $text)) { return }
@@ -793,12 +1020,14 @@ function Update-Project {
     Update-List $p $b
     if ($b) { Open-Branch } else { Show-Message '更新しました。次に開くときに、新しいコンテナを作ります。' }
 }
-# Goes through the login page, because a private repository shows only "404" to a browser that is not logged in.
-function Open-GitHub {
+# On GitHub, goes through the login page, because a private repository shows only "404" to a browser
+# that is not logged in. GitLab asks for the login by itself.
+function Open-Web {
     $url = ($script:items | Where-Object { $_.Kind -eq 'project' -and $_.Project -eq $projectList.SelectedItem }).Value
     if ($url -like 'https://github.com/*') {
         Start-Process ('https://github.com/login?return_to=' + [Uri]::EscapeDataString(([Uri]$url).AbsolutePath))
-    } else { Show-Message 'GitHub の場所が見つかりません。' 'Warning' }
+    } elseif ((Get-Service $projectList.SelectedItem) -eq 'GitLab') { Start-Process $url }
+    else { Show-Message "GitHub や、この PC に設定した GitLab のプロジェクトではありません。" 'Warning' }
 }
 function New-DesktopShortcut {
     $link = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path ([Environment]::GetFolderPath('Desktop')) "$appTitle.lnk"))
@@ -918,13 +1147,29 @@ function Get-SetupItems {
         New-SetupItem 'VS Code の拡張機能' 'wait' 'VS Code のあとに確認します'
     }
 
-    $login = if ($docker -eq 'ok') { Get-Value $check 'login' } else { 'wait' }
-    if ($login -eq 'ok') { New-SetupItem 'GitHub へのログイン' 'ok' (Get-Value $check 'user') }
-    elseif ($login -eq 'wait') { New-SetupItem 'GitHub へのログイン' 'wait' 'Docker のあとに確認します' }
-    else { New-SetupItem 'GitHub へのログイン' 'ng' 'ログインを確認できません' 'ログイン' { Start-GitHubLogin } }
+    # One of the two services is enough.
+    if ($docker -ne 'ok') {
+        New-SetupItem 'GitHub へのログイン' 'wait' 'Docker のあとに確認します'
+        New-SetupItem 'GitLab へのログイン' 'wait' 'Docker のあとに確認します'
+    } else {
+        $hub = Get-Value $check 'user'; $lab = Get-Value $check 'gitlabuser'
+        $script:gitlab = Get-Value $check 'gitlab'
+        if ($hub) { New-SetupItem 'GitHub へのログイン' 'ok' $hub }
+        elseif ($lab) { New-SetupItem 'GitHub へのログイン' 'opt' '使う場合だけ' 'ログイン' { Start-GitHubLogin } }
+        else { New-SetupItem 'GitHub へのログイン' 'ng' 'GitLab だけを使う場合は不要' 'ログイン' { Start-GitHubLogin } }
+        if ($lab) {
+            $note = if (Get-Value $check 'gitlabmode') { '（証明書を無視）' }
+            New-SetupItem 'GitLab へのログイン' 'ok' "$lab$note" '設定を変える' { Start-GitLabLogin }
+        } elseif ($script:gitlab) {
+            $reason = Get-Value $check 'gitlaberror'
+            $detail = if ($reason -match '接続') { '接続できません' } elseif ($reason -match '証明書') { '証明書を確認できません' } else { 'ログインを確認できません' }
+            New-SetupItem 'GitLab へのログイン' 'ng' $detail '設定を変える' { Start-GitLabLogin }
+        } else { New-SetupItem 'GitLab へのログイン' 'opt' '使う場合だけ' '設定' { Start-GitLabLogin } }
+    }
 
-    if ($login -ne 'ok') { New-SetupItem 'ひな形の閲覧' 'wait' 'ログインのあとに確認します' }
-    elseif ((Get-Value $check 'template') -eq 'ok') { New-SetupItem 'ひな形の閲覧' 'ok' $templateRepo }
+    $template = if ($docker -eq 'ok') { Get-Value $check 'template' }
+    if (-not $template) { New-SetupItem 'ひな形の閲覧' 'wait' 'ログインのあとに確認します' }
+    elseif ($template -eq 'ok') { New-SetupItem 'ひな形の閲覧' 'ok' $templateRepo }
     else {
         New-SetupItem 'ひな形の閲覧' 'ng' "$templateRepo を見られません" '対処を見る' {
             Show-Message "GitHub の $templateRepo を取得できません。`nネットワークの接続を確認してください。" 'Warning'
@@ -934,20 +1179,20 @@ function Get-SetupItems {
 
 function Show-Setup {
     $dialog = New-Object Windows.Forms.Form
-    $dialog.Text = 'セットアップ確認'; $dialog.Font = $form.Font; $dialog.StartPosition = 'CenterParent'; $dialog.ClientSize = '640,360'
+    $dialog.Text = 'セットアップ確認'; $dialog.Font = $form.Font; $dialog.StartPosition = 'CenterParent'; $dialog.ClientSize = '640,402'
     $dialog.FormBorderStyle = 'FixedDialog'; $dialog.MaximizeBox = $false; $dialog.MinimizeBox = $false
     $summary = New-Control Label $dialog 16 14 608 24
-    $panel = New-Control Panel $dialog 0 48 640 252
-    $again = New-Control Button $dialog 374 312 130 32 'もう一度確認'
-    $close = New-Control Button $dialog 514 312 110 32 '閉じる'; $close.DialogResult = 'Cancel'
+    $panel = New-Control Panel $dialog 0 48 640 294
+    $again = New-Control Button $dialog 374 354 130 32 'もう一度確認'
+    $close = New-Control Button $dialog 514 354 110 32 '閉じる'; $close.DialogResult = 'Cancel'
     $dialog.CancelButton = $close
     $update = {
         $summary.Text = '確認しています...'; $panel.Controls.Clear()
         $again.Enabled = $false; $close.Enabled = $false; $dialog.Refresh()
         $list = @(Get-SetupItems); $y = 0
         foreach ($item in $list) {
-            $mark = New-Control Label $panel 16 ($y + 6) 70 24 @{ ok = '✓ OK'; ng = '× 必要'; wait = '－ 未確認' }[$item.State]
-            $mark.ForeColor = @{ ok = 'DarkGreen'; ng = 'Firebrick'; wait = 'DimGray' }[$item.State]
+            $mark = New-Control Label $panel 16 ($y + 6) 70 24 @{ ok = '✓ OK'; ng = '× 必要'; wait = '－ 未確認'; opt = '－ 任意' }[$item.State]
+            $mark.ForeColor = @{ ok = 'DarkGreen'; ng = 'Firebrick'; wait = 'DimGray'; opt = 'DimGray' }[$item.State]
             [void](New-Control Label $panel 92 ($y + 6) 160 24 $item.Name)
             [void](New-Control Label $panel 256 ($y + 6) 250 24 $item.Detail)
             if ($item.Fix) {
@@ -957,7 +1202,7 @@ function Show-Setup {
             }
             $y += 42
         }
-        $left = @($list | Where-Object State -ne 'ok').Count
+        $left = @($list | Where-Object State -notin 'ok', 'opt').Count
         $summary.Text = if ($left) { "あと $left 項目です。上から順に進めてください。" } else { '準備は完了しています。' }
         $again.Enabled = $true; $close.Enabled = $true
     }
@@ -979,8 +1224,11 @@ Read-Ai
 $aiList.Add_SelectionChangeCommitted({ Save-Ai })
 $addMenu = New-Object Windows.Forms.ContextMenuStrip
 $addMenu.Font = $form.Font
-$addMenu.Items.Add('GitHub から選ぶ（すでにあるプロジェクト）...').Add_Click({ Add-GitHubProject })
-$addMenu.Items.Add('新しく作る...').Add_Click({ New-Project })
+$addMenu.Items.Add('GitHub から選ぶ（すでにあるプロジェクト）...').Add_Click({ Add-RemoteProject 'GitHub' })
+$addMenu.Items.Add('GitHub に新しく作る...').Add_Click({ New-Project 'GitHub' })
+[void]$addMenu.Items.Add('-')
+$addMenu.Items.Add('GitLab から選ぶ（すでにあるプロジェクト）...').Add_Click({ Add-RemoteProject 'GitLab' })
+$addMenu.Items.Add('GitLab に新しく作る...').Add_Click({ New-Project 'GitLab' })
 $addProject.Add_Click({ $addMenu.Show($addProject, 0, $addProject.Height) })
 $addBranch.Add_Click({
     $v = Show-InputDialog 'ブランチを追加' "$($projectList.SelectedItem) の最新の main から作ります。" 'ブランチ名（例: zabbix-notify、feat/notify）'
@@ -989,7 +1237,7 @@ $addBranch.Add_Click({
 $deleteBranch.Add_Click({ Remove-Branch })
 $deleteProject.Add_Click({ Remove-Project })
 $updateProject.Add_Click({ Update-Project })
-$openGitHub.Add_Click({ Open-GitHub })
+$openWeb.Add_Click({ Open-Web })
 $setup.Add_Click({ Show-Setup })
 $shortcut.Add_Click({ New-DesktopShortcut })
 $refresh.Add_Click({ Update-List; Remove-MergedBranches })

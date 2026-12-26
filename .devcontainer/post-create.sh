@@ -8,6 +8,7 @@ echo "== バージョン =="
 git --version
 go version
 gh --version | head -n 1
+glab --version
 echo "node $(node --version)"
 echo "claude $(claude --version)"
 tt version
