@@ -196,11 +196,28 @@ merged_requests() {
   fi
 }
 
+# Runs inside the tools container. Prints how many things the AI recorded in a work folder
+# but did not yet put into files for git: knowledge notes and matters to decide later.
+count_notes() {
+  local notes=0 matters=0
+  if [ -d "$1/prompts/memory/var/intake/pending" ]; then
+    notes="$(find "$1/prompts/memory/var/intake/pending" -name '*.json' | wc -l)"
+  fi
+  # Asks tt only when the store exists, because asking creates it.
+  if [ -n "$(find "$1/shared/kdb/backlog/data" -name backlog.sqlite -print -quit 2>/dev/null)" ]; then
+    # Reports one when it cannot be read, so that it is not deleted unnoticed.
+    matters="$(set -o pipefail; cd "$1" && timeout 10 tt kdb backlog status 2>/dev/null </dev/null |
+      jq -e '.data | .added + .changed + .deleted')" || matters=1
+  fi
+  printf 'notes=%s\nmatters=%s\n' "$notes" "$matters"
+}
+
 # Runs inside the tools container. Prints the branches that can be deleted without
 # losing work: the pull request into main is merged, it contains the local HEAD,
-# and nothing is uncommitted. Anything uncertain is left out.
+# and nothing is uncommitted. Anything uncertain is left out. Branches with things that
+# count_notes finds are printed as "kept".
 find_merged() {
-  local only="${1:-}" root tree branch head changes requests oid ref ignored
+  local only="${1:-}" root tree branch head changes requests oid ref ignored kind
   for root in /workspaces/*/; do
     root="${root%/}"; cd "$root" || continue
     while read -r tree; do
@@ -220,7 +237,8 @@ find_merged() {
           git merge-base --is-ancestor "$head" "$oid" || continue
         fi
         ignored="$(git -C "$tree" -c core.quotePath=false status --porcelain --ignored | sed -n 's/^!! //p' | paste -sd '|')"
-        printf 'merged\t%s\t%s\t%s\n' "${root##*/}" "$branch" "$ignored"
+        kind=merged; [ "$(count_notes "$tree")" = $'notes=0\nmatters=0' ] || kind=kept
+        printf '%s\t%s\t%s\t%s\n' "$kind" "${root##*/}" "$branch" "$ignored"
         break
       done <<<"$requests"
     done < <(git worktree list --porcelain | sed -n 's/^worktree //p')
@@ -422,13 +440,13 @@ case "$command" in
       mounts+=(-v "$path:/workspaces/${path##*/}")
     done
     [ "${#mounts[@]}" -gt 0 ] || exit 0
-    tools "${mounts[@]}" "$image" timeout 30 bash -c "$(declare -f merged_requests find_merged); find_merged" 2>/dev/null || true
+    tools "${mounts[@]}" "$image" timeout 30 bash -c "$(declare -f merged_requests count_notes find_merged); find_merged" 2>/dev/null || true
     ;;
   delete-merged)
     # Checks again because the branch may have changed after it was listed.
     check_names branch; check_project; prepare_image
-    found="$(in_project bash -c "$(declare -f merged_requests find_merged)"'; find_merged "$1"' _ "$branch")"
-    [ -n "$found" ] || fail "状態が変わったか、確認できないため、削除しませんでした: $branch"
+    found="$(in_project bash -c "$(declare -f merged_requests count_notes find_merged)"'; find_merged "$1"' _ "$branch")"
+    [[ "$found" == merged* ]] || fail "状態が変わったか、確認できないため、削除しませんでした: $branch"
     in_project bash -euc 'tt delete "$1" --force --yes; test ! -e "work/$1"' _ "$branch"
     echo "マージ済みのブランチを片付けました: $project / $branch"
     ;;
@@ -443,13 +461,14 @@ case "$command" in
   check-branch)
     check_names branch; check_project; prepare_image
     # Assign first so that a failing git command stops here instead of reporting 0.
-    in_project bash -euo pipefail -c '
+    in_project bash -euo pipefail -c "$(declare -f count_notes)"'
       # A broken worktree would silently resolve to the parent repository.
       [ "$(git -C "work/$1" rev-parse --show-toplevel)" = "$PWD/work/$1" ] || { echo "作業フォルダが壊れています: work/$1"; exit 1; }
       dirty=$(git -C "work/$1" status --porcelain | wc -l)
       head=$(git -C "work/$1" rev-parse HEAD)
       unpushed=$(git rev-list --count "$1" "$head" --not --remotes)
-      printf "dirty=%s\nunpushed=%s\nstash=0\n" "$dirty" "$unpushed"' _ "$branch"
+      printf "dirty=%s\nunpushed=%s\nstash=0\n" "$dirty" "$unpushed"
+      count_notes "$PWD/work/$1"' _ "$branch"
     ;;
   delete-branch)
     check_names branch; check_project; prepare_image
@@ -458,18 +477,21 @@ case "$command" in
     ;;
   check-project)
     check_names; check_project; prepare_image
-    in_project bash -euo pipefail -c '
-      dirty=0; heads=()
+    in_project bash -euo pipefail -c "$(declare -f count_notes)"'
+      dirty=0; notes=0; matters=0; heads=()
       trees=$(git worktree list --porcelain | sed -n "s/^worktree //p")
       while read -r tree; do
         [ "$(git -C "$tree" rev-parse --show-toplevel)" = "$tree" ] || { echo "作業フォルダが壊れています: $tree"; exit 1; }
         count=$(git -C "$tree" status --porcelain | wc -l)
         dirty=$((dirty + count))
+        counts=$(count_notes "$tree")
+        count=${counts#notes=}; notes=$((notes + ${count%%[!0-9]*}))
+        matters=$((matters + ${counts##*=}))
         heads+=("$(git -C "$tree" rev-parse HEAD)")
       done <<<"$trees"
       unpushed=$(git rev-list --count --branches "${heads[@]}" --not --remotes)
       stash=$(git stash list | wc -l)
-      printf "dirty=%s\nunpushed=%s\nstash=%s\n" "$dirty" "$unpushed" "$stash"'
+      printf "dirty=%s\nunpushed=%s\nstash=%s\nnotes=%s\nmatters=%s\n" "$dirty" "$unpushed" "$stash" "$notes" "$matters"'
     ;;
   delete-project)
     # Deletes only the local folder, its containers and the Docker data inside them.

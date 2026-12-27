@@ -258,15 +258,20 @@ function Update-Branches($branch) {
     Update-Buttons
 }
 
-# Offers to delete the branches whose pull request is merged. Declined ones stay marked in the list.
+# Offers to delete the branches whose pull request is merged. Declined ones stay marked in the list,
+# and so do those with knowledge notes that would be lost.
 function Remove-MergedBranches {
     $log.AppendText("マージ済みのブランチを調べています...`r`n")
-    $found = @((Invoke-Backend @('merged') -Quiet).Lines | Where-Object { $_ -like "merged`t*" } | ForEach-Object {
-        $f = $_ -split "`t"; [pscustomobject]@{ Project = $f[1]; Branch = $f[2]; Ignored = @($f[3] -split '\|' | Where-Object { $_ }) }
+    $found = @((Invoke-Backend @('merged') -Quiet).Lines | Where-Object { $_ -match "^(merged|kept)`t" } | ForEach-Object {
+        $f = $_ -split "`t"; [pscustomobject]@{ Kept = $f[0] -eq 'kept'; Project = $f[1]; Branch = $f[2]; Ignored = @($f[3] -split '\|' | Where-Object { $_ }) }
     })
     $script:merged = @($found | ForEach-Object { "$($_.Project)/$($_.Branch)" })
+    foreach ($m in $found | Where-Object Kept) {
+        $log.AppendText("未整理の知識メモなどがあるため、片付けずに残します: $($m.Project) / $($m.Branch)`r`n")
+    }
+    if ($found) { Update-Branches $branchList.SelectedItem }
+    $found = @($found | Where-Object { -not $_.Kept })
     if (-not $found) { $log.AppendText("片付けるブランチは見つかりませんでした。`r`n"); return }
-    Update-Branches $branchList.SelectedItem
     $text = "マージ済みのブランチが $($found.Count) つあります。PC から片付けますか？`n"
     foreach ($m in $found | Select-Object -First 10) {
         $text += "`n・$($m.Project) / $($m.Branch)"
@@ -458,12 +463,19 @@ function New-Project($service) {
 # Shows what would be lost. The name must be typed when anything exists only on this PC.
 function Confirm-Delete($name, $check, $summary, [switch]$AlwaysType) {
     $dirty = [int](Get-Value $check 'dirty'); $unpushed = [int](Get-Value $check 'unpushed'); $stash = [int](Get-Value $check 'stash')
-    $risky = ($dirty + $unpushed + $stash) -gt 0
+    $notes = [int](Get-Value $check 'notes'); $matters = [int](Get-Value $check 'matters')
+    $risky = ($dirty + $unpushed + $stash + $notes + $matters) -gt 0
     $text = "$summary`n先に、この作業を開いている VS Code を閉じてください。`n"
     if ($risky) {
         $text += "`n【注意】この PC にしかない次の作業は、元に戻せません。`n・コミットしていないファイル: $dirty 件`n・push していないコミット: $unpushed 件"
         if ($stash) { $text += "`n・stash: $stash 件" }
-    } else { $text += "`nコミットと push が済んでいない作業は、見つかりませんでした。" }
+        if ($notes) { $text += "`n・AI が書いた、未整理の知識メモ: $notes 件" }
+        if ($matters) { $text += "`n・AI が書いた、未整理の「後で決めること」: $matters 件" }
+        if ($notes + $matters) {
+            $text += "`n`nメモを残すには、削除をやめて、AI に次のように頼みます。`n" +
+                "「未整理の遠方知識と知識DBを体系化して、`n　コミットと push をして」"
+        }
+    } else { $text += "`n未コミット、未 push の作業と、未整理の知識メモは、見つかりませんでした。" }
     if (-not $risky -and -not $AlwaysType) { return Confirm-Action "$text`n`n削除しますか？" }
     $typed = Show-InputDialog '削除の確認' $text "削除するには「$name」と入力してください"
     if (-not $typed) { return $false }
