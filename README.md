@@ -22,6 +22,8 @@
 
 ### ランチャーの操作
 
+全部のボタンの説明と、場面ごとの進め方は、[ランチャーの使い方](https://github.com/nao2000com/tt-starter/blob/main/docs/launcher.md) にあります。
+
 | したいこと | 操作 |
 | --- | --- |
 | 新しいプロジェクトを作る | 左の **追加...** → **GitHub に新しく作る** か **GitLab に新しく作る**。作成先は、自分のアカウントか、組織・グループから選びます。非公開（private）で作ります |
@@ -72,6 +74,8 @@
 
 ## 作業の進め方
 
+全部の項目の説明と、進め方の例は、[Tokotachi メニューの使い方](https://github.com/nao2000com/tt-starter/blob/main/docs/menu.md) にあります。
+
 VS Code の左の **Tokotachi メニュー**（チェックリストのアイコン）で **やること** を選び、内容を書いて **AI の入力欄に入れる** を押します。文章を確かめてから、自分で送信します。
 
 1. **要件をまとめて仕様書を作る**: ざっくりした要件で始められます。
@@ -92,6 +96,7 @@ VS Code の左の **Tokotachi メニュー**（チェックリストのアイコ
 
 ## tt-starter を変更する人へ
 
+- ランチャーのボタンやメニューの項目を変えたら、`docs/launcher.md` と `docs/menu.md` も直してください。
 - 各ツールの版は [.devcontainer/Dockerfile](.devcontainer/Dockerfile) の `ARG` と、[.devcontainer/devcontainer.json](.devcontainer/devcontainer.json) の `features` で固定しています。
 - ランチャーは `tools/windows/open-project.ps1` と `manage-projects.sh` を直し、`tools/windows/build-launcher.sh` で 1 ファイルに作り直します。Dockerfile を変えたときも作り直してください。配るときは、先に `tools/windows/version.txt` の版を上げます。上げないと、お知らせが出ません。
 - Tokotachi メニューは、VS Code の拡張機能です。項目と文面は [.devcontainer/tokotachi-menu/menu.json](.devcontainer/tokotachi-menu/menu.json) で直します。コンテナを作るときに組み込むので、直したら **開発環境を更新** を押します。
