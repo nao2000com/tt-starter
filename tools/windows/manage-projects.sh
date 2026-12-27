@@ -80,6 +80,31 @@ in_project() { tools -v "$dir:/workspaces/$project" -w "/workspaces/$project" "$
 
 gitlab_api() { tools "$image" timeout 60 glab api --hostname "${gitlab#*://}" "$@"; }
 
+# The projects where the AI may work with fewer questions. Kept outside of the projects: it is
+# the choice of one person, and it is written to the container again on every opening.
+auto_file="$config/auto-approve"
+auto_approve() { grep -qxF -- "$1" "$auto_file" 2>/dev/null && echo on || echo off; }
+set_auto_approve() {
+  local others; others="$(grep -vxF -- "$project" "$auto_file" 2>/dev/null || true)"
+  mkdir -p "$config"
+  { if [ -n "$others" ]; then printf '%s\n' "$others"; fi
+    if [ "$1" = on ]; then echo "$project"; fi; } >"$auto_file.new"
+  mv "$auto_file.new" "$auto_file"
+}
+# Runs in the container. Changes the settings that VS Code uses only in this container.
+# "on" lets another AI review the actions (Copilot: assisted, Claude Code: auto) instead of
+# skipping all checks. Claude Code has no value for auto: it starts with it when nothing is set.
+write_approval() {
+  local file=~/.vscode-server/data/Machine/settings.json new
+  [ -e "$file" ] || echo '{}' >"$file"
+  new="$(jq --arg mode "$1" '
+    ."chat.tools.global.autoApprove" = false
+    | ."chat.defaultConfiguration" = {mode: "interactive", approvals: (if $mode == "on" then "assisted" else "manual" end)}
+    | if $mode == "on" then del(."claudeCode.initialPermissionMode") else ."claudeCode.initialPermissionMode" = "manual" end
+  ' "$file")" && [ -n "$new" ] || return 1
+  [ "$new" = "$(cat "$file")" ] || printf '%s\n' "$new" >"$file"
+}
+
 # Returns 0 when GitLab answers, 11 when its certificate is not trusted, 1 otherwise.
 probe_gitlab() {
   local code=0 options=(-sS -o /dev/null --max-time 15)
@@ -425,6 +450,7 @@ case "$command" in
       [ -d "$path/.git" ] && [ -f "$path/.devcontainer/devcontainer.json" ] || continue
       url="$(git -C "$path" remote get-url origin 2>/dev/null || true)"
       printf 'project\t%s\t%s\n' "$name" "${url%.git}"
+      printf 'auto\t%s\t%s\n' "$name" "$(auto_approve "$name")"
       rules_state "$path"
       [ -d "$path/work" ] || continue
       find "$path/work" -mindepth 2 -maxdepth 4 -name .git -type f \
@@ -622,6 +648,28 @@ case "$command" in
     remove_containers >/dev/null
     echo "main を取り込み、古いコンテナを消しました: $project"
     ;;
+  set-auto)
+    # Arguments: project, on or off. Used the next time the project is opened.
+    mode="$branch"; branch=; check_names; check_project
+    case "$mode" in on|off) set_auto_approve "$mode";; *) fail "不明な設定です: $mode";; esac
+    ;;
+  apply-auto)
+    # Runs while VS Code opens the project, because the container may not exist yet and
+    # VS Code creates the settings when it connects for the first time.
+    check_names; check_project
+    for ((i = 0; i < 1200; i++)); do
+      # The containers of the launcher itself also mount the folder, but have no VS Code.
+      for container in $(docker ps -q --filter "volume=$dir"); do
+        docker exec -u vscode "$container" sh -c 'test -e ~/.vscode-server/data/Machine/.writeMachineSettingsMarker' 2>/dev/null || continue
+        mode="$(auto_approve "$project")"
+        docker exec -u vscode "$container" bash -c "$(declare -f write_approval)"'; write_approval "$1"' _ "$mode" ||
+          fail "自動承認の設定を書き込めませんでした: $project"
+        echo "applied=$mode"; exit 0
+      done
+      sleep 1.5
+    done
+    fail "開発コンテナが起動しないため、自動承認の設定を書き込めませんでした: $project"
+    ;;
   check-branch)
     check_names branch; check_project; prepare_image
     # Assign first so that a failing git command stops here instead of reporting 0.
@@ -725,6 +773,7 @@ case "$command" in
       docker volume rm "$volume" >/dev/null || echo "消せなかったボリュームがあります: $volume"
     done
     rm -rf -- "${dir:?}"
+    set_auto_approve off
     echo "PC から削除しました: $project"
     ;;
   *) fail "不明な操作です: $command";;

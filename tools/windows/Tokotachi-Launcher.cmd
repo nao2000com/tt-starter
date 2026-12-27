@@ -99,6 +99,31 @@ in_project() { tools -v "$dir:/workspaces/$project" -w "/workspaces/$project" "$
 
 gitlab_api() { tools "$image" timeout 60 glab api --hostname "${gitlab#*://}" "$@"; }
 
+# The projects where the AI may work with fewer questions. Kept outside of the projects: it is
+# the choice of one person, and it is written to the container again on every opening.
+auto_file="$config/auto-approve"
+auto_approve() { grep -qxF -- "$1" "$auto_file" 2>/dev/null && echo on || echo off; }
+set_auto_approve() {
+  local others; others="$(grep -vxF -- "$project" "$auto_file" 2>/dev/null || true)"
+  mkdir -p "$config"
+  { if [ -n "$others" ]; then printf '%s\n' "$others"; fi
+    if [ "$1" = on ]; then echo "$project"; fi; } >"$auto_file.new"
+  mv "$auto_file.new" "$auto_file"
+}
+# Runs in the container. Changes the settings that VS Code uses only in this container.
+# "on" lets another AI review the actions (Copilot: assisted, Claude Code: auto) instead of
+# skipping all checks. Claude Code has no value for auto: it starts with it when nothing is set.
+write_approval() {
+  local file=~/.vscode-server/data/Machine/settings.json new
+  [ -e "$file" ] || echo '{}' >"$file"
+  new="$(jq --arg mode "$1" '
+    ."chat.tools.global.autoApprove" = false
+    | ."chat.defaultConfiguration" = {mode: "interactive", approvals: (if $mode == "on" then "assisted" else "manual" end)}
+    | if $mode == "on" then del(."claudeCode.initialPermissionMode") else ."claudeCode.initialPermissionMode" = "manual" end
+  ' "$file")" && [ -n "$new" ] || return 1
+  [ "$new" = "$(cat "$file")" ] || printf '%s\n' "$new" >"$file"
+}
+
 # Returns 0 when GitLab answers, 11 when its certificate is not trusted, 1 otherwise.
 probe_gitlab() {
   local code=0 options=(-sS -o /dev/null --max-time 15)
@@ -444,6 +469,7 @@ case "$command" in
       [ -d "$path/.git" ] && [ -f "$path/.devcontainer/devcontainer.json" ] || continue
       url="$(git -C "$path" remote get-url origin 2>/dev/null || true)"
       printf 'project\t%s\t%s\n' "$name" "${url%.git}"
+      printf 'auto\t%s\t%s\n' "$name" "$(auto_approve "$name")"
       rules_state "$path"
       [ -d "$path/work" ] || continue
       find "$path/work" -mindepth 2 -maxdepth 4 -name .git -type f \
@@ -641,6 +667,28 @@ case "$command" in
     remove_containers >/dev/null
     echo "main を取り込み、古いコンテナを消しました: $project"
     ;;
+  set-auto)
+    # Arguments: project, on or off. Used the next time the project is opened.
+    mode="$branch"; branch=; check_names; check_project
+    case "$mode" in on|off) set_auto_approve "$mode";; *) fail "不明な設定です: $mode";; esac
+    ;;
+  apply-auto)
+    # Runs while VS Code opens the project, because the container may not exist yet and
+    # VS Code creates the settings when it connects for the first time.
+    check_names; check_project
+    for ((i = 0; i < 1200; i++)); do
+      # The containers of the launcher itself also mount the folder, but have no VS Code.
+      for container in $(docker ps -q --filter "volume=$dir"); do
+        docker exec -u vscode "$container" sh -c 'test -e ~/.vscode-server/data/Machine/.writeMachineSettingsMarker' 2>/dev/null || continue
+        mode="$(auto_approve "$project")"
+        docker exec -u vscode "$container" bash -c "$(declare -f write_approval)"'; write_approval "$1"' _ "$mode" ||
+          fail "自動承認の設定を書き込めませんでした: $project"
+        echo "applied=$mode"; exit 0
+      done
+      sleep 1.5
+    done
+    fail "開発コンテナが起動しないため、自動承認の設定を書き込めませんでした: $project"
+    ;;
   check-branch)
     check_names branch; check_project; prepare_image
     # Assign first so that a failing git command stops here instead of reporting 0.
@@ -744,6 +792,7 @@ case "$command" in
       docker volume rm "$volume" >/dev/null || echo "消せなかったボリュームがあります: $volume"
     done
     rm -rf -- "${dir:?}"
+    set_auto_approve off
     echo "PC から削除しました: $project"
     ;;
   *) fail "不明な操作です: $command";;
@@ -848,7 +897,7 @@ RUN if [ -d /tmp/tokotachi-menu ]; then \
     fi
 '@
     'version.txt' = @'
-0.12.0
+0.13.0
 '@
     'check.js' = @'
 // Checks the form of shared rules and looks for things that do not belong in them.
@@ -1384,7 +1433,7 @@ function New-Control($type, $parent, $x, $y, $w, $h, $text = '') {
 }
 
 $form = New-Object Windows.Forms.Form
-$form.Text = "$appTitle $version"; $form.ClientSize = '640,552'; $form.StartPosition = 'CenterScreen'
+$form.Text = "$appTitle $version"; $form.ClientSize = '640,580'; $form.StartPosition = 'CenterScreen'
 $form.FormBorderStyle = 'FixedSingle'; $form.MaximizeBox = $false
 $form.Font = New-Object Drawing.Font('Yu Gothic UI', 10)
 
@@ -1405,15 +1454,16 @@ $rulesStop = New-Control Button $form 512 294 112 32 '外す...'
 $open = New-Control Button $form 16 344 290 44 'VS Code で開く'
 $updateProject = New-Control Button $form 334 344 290 44 '開発環境を更新'
 $open.Font = New-Object Drawing.Font('Yu Gothic UI', 12, [Drawing.FontStyle]::Bold)
-$log = New-Control TextBox $form 16 402 608 90
+$auto = New-Control CheckBox $form 18 396 606 26 '自動承認（危険かどうかを AI が判断し、確認の回数を減らす）'
+$log = New-Control TextBox $form 16 430 608 90
 $log.Multiline = $true; $log.ReadOnly = $true; $log.ScrollBars = 'Vertical'
-$progress = New-Control ProgressBar $form 16 508 134 22
+$progress = New-Control ProgressBar $form 16 536 134 22
 $progress.Style = 'Marquee'; $progress.Visible = $false
-$setup = New-Control Button $form 160 502 168 32 'セットアップ確認'
-$shortcut = New-Control Button $form 334 502 186 32 'デスクトップに置く'
-$refresh = New-Control Button $form 526 502 98 32 '再読み込み'
+$setup = New-Control Button $form 160 530 168 32 'セットアップ確認'
+$shortcut = New-Control Button $form 334 530 186 32 'デスクトップに置く'
+$refresh = New-Control Button $form 526 530 98 32 '再読み込み'
 
-$newVersion = New-Control LinkLabel $form 16 544 608 24
+$newVersion = New-Control LinkLabel $form 16 572 608 24
 $newVersion.Visible = $false
 
 function Show-Message($text, $icon = 'Information') {
@@ -1464,10 +1514,14 @@ function Set-Busy([bool]$busy) {
 function Update-Buttons {
     $hasProject = -not $script:busy -and $null -ne $projectList.SelectedItem
     $hasBranch = $hasProject -and $null -ne $branchList.SelectedItem
-    foreach ($c in $deleteProject, $openWeb, $addBranch, $updateProject, $rulesMain, $rulesStop) { $c.Enabled = $hasProject }
+    foreach ($c in $deleteProject, $openWeb, $addBranch, $updateProject, $rulesMain, $rulesStop, $auto) { $c.Enabled = $hasProject }
     foreach ($c in $deleteBranch, $open) { $c.Enabled = $hasBranch }
     $openWeb.Text = Get-Service $projectList.SelectedItem
+    $auto.Checked = (Get-AutoItem $projectList.SelectedItem).Value -eq 'on'
     Update-Rules
+}
+function Get-AutoItem($project) {
+    $script:items | Where-Object { $_.Kind -eq 'auto' -and $_.Project -eq $project } | Select-Object -First 1
 }
 # The common rules of the chosen project.
 function Get-RulesState($project) {
@@ -1708,7 +1762,51 @@ function Open-Branch {
     $project = $projectList.SelectedItem; $branch = $branchList.SelectedItem
     $uri = Get-FolderUri $project $branch
     Start-Process $code -ArgumentList '--folder-uri', $uri
+    Start-Approval $project
     $log.AppendText("VS Code で開いています: $project / $branch`r`n")
+}
+
+# Hands the choice about approvals to the container while VS Code opens it. The first time this
+# waits for minutes, so it does not block the window. It goes on when the window is closed.
+$script:approvals = @()
+$approvalTimer = New-Object Windows.Forms.Timer
+$approvalTimer.Interval = 1000
+function Start-Approval($project) {
+    if ($script:approvals | Where-Object Project -eq $project) { return }
+    $info = New-Object Diagnostics.ProcessStartInfo 'wsl.exe'
+    $info.Arguments = "-d $script:distroName --cd `"$scriptDir`" -- bash -c `"exec bash ./manage-projects.sh apply-auto $project 2>&1`""
+    $info.UseShellExecute = $false; $info.CreateNoWindow = $true
+    $info.RedirectStandardInput = $true; $info.RedirectStandardOutput = $true
+    $info.StandardOutputEncoding = [Text.Encoding]::UTF8
+    $process = [Diagnostics.Process]::Start($info)
+    $process.StandardInput.Close()
+    $script:approvals += [pscustomobject]@{ Project = $project; Process = $process }
+    $approvalTimer.Start()
+}
+function Show-Approvals {
+    $done = @($script:approvals | Where-Object { $_.Process.HasExited })
+    foreach ($a in $done) {
+        $lines = $a.Process.StandardOutput.ReadToEnd().Trim()
+        $text = switch ($lines) {
+            'applied=on' { "自動承認をオンにしました: $($a.Project)（新しい会話から）" }
+            'applied=off' { "自動承認をオフにしました: $($a.Project)（新しい会話から）" }
+            default { $lines }
+        }
+        $log.AppendText("$text`r`n")
+    }
+    $script:approvals = @($script:approvals | Where-Object { $_ -notin $done })
+    if (-not $script:approvals) { $approvalTimer.Stop() }
+}
+function Set-Auto {
+    $p = $projectList.SelectedItem; $mode = if ($auto.Checked) { 'on' } else { 'off' }
+    $text = "$p で、AI がコマンドの実行などの前に確認する回数を減らします。`n`n" +
+        "危険かどうかは、別の AI が判断します。見落としもあり、確認なしで push や削除が行われることもあります。`n" +
+        "対象は Claude Code と GitHub Copilot です。この PC だけの設定で、ほかの人やプロジェクトには影響しません。`n`nオンにしますか？"
+    if (($mode -eq 'off' -or (Confirm-Action $text)) -and (Invoke-Action @('set-auto', $p, $mode))) {
+        (Get-AutoItem $p).Value = $mode
+        $log.AppendText("自動承認の設定を変えました。次に「VS Code で開く」を押すと反映します: $p`r`n")
+    }
+    Update-Buttons
 }
 
 function Add-Branch($project, $branch) {
@@ -1986,7 +2084,7 @@ function Show-NewVersion {
     if ($latest -notmatch '^\d+\.\d+\.\d+$' -or [version]$latest -le [version]$version) { return }
     $newVersion.Text = "新しい版 $latest があります（今は $version）。ここを押すと、入れ替え方を表示します。"
     $newVersion.Visible = $true
-    $form.ClientSize = '640,576'
+    $form.ClientSize = '640,604'
 }
 function Get-NewVersion {
     Show-Message ("ダウンロードのページと、今のランチャーがあるフォルダを開きます。`n`n1. ページの右上にあるダウンロードのボタンを押します。`n" +
@@ -2187,6 +2285,8 @@ $addBranch.Add_Click({
 $deleteBranch.Add_Click({ Remove-Branch })
 $deleteProject.Add_Click({ Remove-Project })
 $updateProject.Add_Click({ Update-Project })
+$auto.Add_Click({ Set-Auto })
+$approvalTimer.Add_Tick({ Show-Approvals })
 $rulesMain.Add_Click({ Set-Rules })
 $rulesStop.Add_Click({ Stop-Rules })
 $openWeb.Add_Click({ Open-Web })
