@@ -27,7 +27,8 @@
   "postCreateCommand": "bash .devcontainer/post-create.sh",
   "customizations": {
     "vscode": {
-      "extensions": ["anthropic.claude-code", "golang.go"]
+      // The last one is the menu that the Dockerfile packs from tokotachi-menu/
+      "extensions": ["anthropic.claude-code", "golang.go", "/opt/tokotachi-menu.vsix"]
     }
   }
 }

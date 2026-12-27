@@ -83,3 +83,10 @@ ENV PATH=/home/vscode/.local/bin:/home/vscode/go/bin:/usr/local/go/bin:${PATH}
 USER vscode
 RUN curl -fsSL https://claude.ai/install.sh | bash -s -- "${CLAUDE_CODE_VERSION}"
 USER root
+
+# Menu for VS Code, installed through devcontainer.json. The launcher builds this file
+# without the folder, for its own tools, and then the menu is left out.
+COPY tokotachi-men[u] /tmp/tokotachi-menu/extension/
+RUN if [ -d /tmp/tokotachi-menu ]; then \
+      cd /tmp/tokotachi-menu; zip -qr /opt/tokotachi-menu.vsix extension; rm -rf /tmp/tokotachi-menu; \
+    fi

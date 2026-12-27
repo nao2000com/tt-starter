@@ -1,0 +1,21 @@
+{
+  "name": "tokotachi-menu",
+  "displayName": "Tokotachi メニュー",
+  "description": "やることを選ぶと、AI への頼み方を組み立てて入力欄に入れます。",
+  "publisher": "tt-starter",
+  "version": "1.0.0",
+  "license": "MIT",
+  "engines": { "vscode": "^1.100.0" },
+  "main": "./extension.js",
+  "extensionKind": ["workspace"],
+  "activationEvents": ["onStartupFinished"],
+  "capabilities": { "untrustedWorkspaces": { "supported": true } },
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [{ "id": "tokotachi", "title": "Tokotachi", "icon": "icon.svg" }]
+    },
+    "views": {
+      "tokotachi": [{ "id": "tokotachiMenu", "name": "メニュー", "type": "webview", "icon": "icon.svg" }]
+    }
+  }
+}

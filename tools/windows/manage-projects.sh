@@ -259,22 +259,6 @@ case "$command" in
         while read -r tree; do printf 'branch\t%s\t%s\n' "$name" "${tree#"$path/work/"}"; done
     done
     ;;
-  wait-extension)
-    # Waits until a VS Code window that opens from now on has started the extension.
-    # The extension host creates one log folder per extension when it starts it.
-    check_names; check_project
-    [[ "$branch" =~ ^[A-Za-z0-9.-]+$ ]] || fail "拡張機能の名前が正しくありません。"
-    started="$(date +%s)"
-    while [ $(($(date +%s) - started)) -lt 1200 ]; do
-      sleep 2
-      id="$(docker ps -q --filter "label=devcontainer.config_file=$dir/.devcontainer/devcontainer.json" | head -n 1)" || continue
-      [ -n "$id" ] || continue
-      found="$(docker exec "$id" find /home/vscode/.vscode-server/data/logs -mindepth 3 -maxdepth 3 \
-        -name "$branch" -newermt "@$started" 2>/dev/null)" || continue
-      if [ -n "$found" ]; then exit 0; fi
-    done
-    exit 1
-    ;;
   check)
     # Reports the setup state without changing anything.
     echo "uid=$(id -u)"

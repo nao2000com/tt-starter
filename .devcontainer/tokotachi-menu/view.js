@@ -1,0 +1,102 @@
+// The page inside the menu. It only collects the choices; extension.js builds the text.
+const vscode = acquireVsCodeApi();
+const form = document.getElementById('form');
+// The texts and checks are kept for each task, also while the menu is hidden.
+const state = { task: 'next', inputs: {}, checks: {}, files: {}, ...vscode.getState() };
+let groups = []; let documents = []; let ai = 'claude';
+
+function element(name, properties = {}, ...children) {
+  const created = Object.assign(document.createElement(name), properties);
+  created.append(...children);
+  return created;
+}
+function save() { vscode.setState(state); }
+
+function select(id, options, value, change) {
+  const list = element('select', { id }, ...options);
+  list.value = value;
+  list.addEventListener('change', () => change(list.value));
+  return list;
+}
+
+function render() {
+  const tasks = groups.flatMap((group) => group.tasks);
+  const task = tasks.find((candidate) => candidate.id === state.task) ?? tasks[0];
+  state.task = task.id;
+  const parts = [];
+
+  parts.push(element('label', { htmlFor: 'ai' }, '使う AI'), select('ai', [
+    element('option', { value: 'claude' }, 'Claude Code'),
+    element('option', { value: 'copilot' }, 'GitHub Copilot'),
+  ], ai, (value) => { ai = value; vscode.postMessage({ type: 'ai', ai }); }));
+
+  parts.push(element('label', { htmlFor: 'task' }, 'やること'), select('task', groups.map((group) =>
+    element('optgroup', { label: group.group }, ...group.tasks.map((each) => element('option', { value: each.id }, each.label)))),
+  task.id, (value) => { state.task = value; save(); render(); document.getElementById('task').focus(); }));
+  parts.push(element('p', { className: 'help' }, task.help));
+
+  let ready = true;
+  if (task.file) {
+    const found = documents.filter((each) => task.file.kinds.includes(each.kind));
+    if (found.length) {
+      // Follows the newest one until the user chooses another.
+      const chosen = found.find((each) => each.path === state.files[task.id]) ?? found[0];
+      parts.push(element('label', { htmlFor: 'file' }, task.file.label), select('file', found.map((each) =>
+        element('option', { value: each.path, title: each.path },
+          `${each.path.split('/').pop()}${task.file.kinds.length > 1 ? `（${each.kind === 'ideas' ? '仕様書' : '計画'}）` : ''}`)),
+      chosen.path, (value) => { state.files[task.id] = value; save(); }));
+    } else {
+      ready = false;
+      parts.push(element('p', { className: 'missing' }, task.file.missing ?? '仕様書も実装計画も、まだありません。'));
+    }
+  }
+
+  const buttons = [
+    element('button', { type: 'submit' }, 'AI の入力欄に入れる'),
+    element('button', { type: 'button', id: 'copy', className: 'secondary' }, 'コピー'),
+  ];
+  const updateButtons = () => {
+    const enabled = ready && (!task.input?.required || (state.inputs[task.id] ?? '').trim() !== '');
+    for (const button of buttons) button.disabled = !enabled;
+  };
+  if (task.input) {
+    const input = element('textarea', { id: 'input', rows: 6, placeholder: task.input.placeholder, value: state.inputs[task.id] ?? '' });
+    input.addEventListener('input', () => { state.inputs[task.id] = input.value; save(); updateButtons(); });
+    parts.push(element('label', { htmlFor: 'input' }, task.input.label), input);
+  }
+  if (task.checks) {
+    state.checks[task.id] ??= task.checks.flatMap((check, index) => (check.on ? [index] : []));
+    for (const [index, check] of task.checks.entries()) {
+      const box = element('input', { type: 'checkbox', checked: state.checks[task.id].includes(index) });
+      box.addEventListener('change', () => {
+        state.checks[task.id] = state.checks[task.id].filter((each) => each !== index).concat(box.checked ? [index] : []);
+        save();
+      });
+      parts.push(element('label', { className: 'check' }, box, element('span', {}, check.label)));
+    }
+  }
+  parts.push(element('div', { className: 'buttons' }, ...buttons),
+    element('p', { className: 'help' }, 'まだ送信はしません。AI の入力欄で文章を確かめてから送信してください。'));
+  form.replaceChildren(...parts);
+  updateButtons();
+}
+
+function send(type) {
+  vscode.postMessage({ type, choice: {
+    task: state.task, ai, file: document.getElementById('file')?.value, input: state.inputs[state.task], checks: state.checks[state.task],
+  } });
+}
+form.addEventListener('submit', (event) => { event.preventDefault(); send('open'); });
+form.addEventListener('click', (event) => { if (event.target.id === 'copy') send('copy'); });
+
+window.addEventListener('message', ({ data }) => {
+  if (data.type === 'menu') ({ groups, ai } = data);
+  if (data.type === 'documents') ({ documents } = data);
+  if (!groups.length) return;
+  // Redrawing must not take the cursor away from someone who is typing.
+  const active = document.activeElement?.id; const start = document.activeElement?.selectionStart;
+  render();
+  const again = active && document.getElementById(active);
+  if (again) { again.focus(); if (active === 'input') again.setSelectionRange(start, start); }
+});
+vscode.postMessage({ type: 'ready' });

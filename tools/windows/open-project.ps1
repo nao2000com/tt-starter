@@ -58,10 +58,7 @@ $openWeb = New-Control Button $form 236 244 70 32 'GitHub'
 $addBranch = New-Control Button $form 334 244 142 32 '追加...'
 $deleteBranch = New-Control Button $form 482 244 142 32 'ブランチを削除'
 $open = New-Control Button $form 16 292 290 44 'VS Code で開く'
-$aiList = New-Control ComboBox $form 314 300 142 30
-$aiList.DropDownStyle = 'DropDownList'
-$aiList.Items.AddRange(@('AI は開かない', 'Claude Code', 'GitHub Copilot'))
-$updateProject = New-Control Button $form 464 292 160 44 '開発環境を更新'
+$updateProject = New-Control Button $form 334 292 290 44 '開発環境を更新'
 $open.Font = New-Object Drawing.Font('Yu Gothic UI', 12, [Drawing.FontStyle]::Bold)
 $log = New-Control TextBox $form 16 350 608 90
 $log.Multiline = $true; $log.ReadOnly = $true; $log.ScrollBars = 'Vertical'
@@ -314,80 +311,8 @@ function Open-Branch {
     if (-not $code) { Show-Message 'VS Code が見つかりません。「セットアップ確認」を開いてください。' 'Error'; return }
     $project = $projectList.SelectedItem; $branch = $branchList.SelectedItem
     $uri = Get-FolderUri $project $branch
-    Stop-AiWait
-    if ($aiList.SelectedIndex -gt 0) {
-        # A window that is already open may have a conversation in progress, so leave it as it is.
-        if (Test-WindowOpen $branch) { $log.AppendText("すでに開いています。AI は VS Code の中で切り替えてください。`r`n") }
-        else { Start-AiWait $project $uri $aiList.SelectedItem }
-    }
     Start-Process $code -ArgumentList '--folder-uri', $uri
     $log.AppendText("VS Code で開いています: $project / $branch`r`n")
-}
-
-# Opens the chosen AI after the extension has started in the new window.
-Add-Type @'
-using System; using System.Collections.Generic; using System.Runtime.InteropServices; using System.Text;
-public static class TtWindows {
-    delegate bool Callback(IntPtr window, IntPtr data);
-    [DllImport("user32.dll")] static extern bool EnumWindows(Callback callback, IntPtr data);
-    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr window, StringBuilder text, int size);
-    public static string[] Titles() {
-        var titles = new List<string>();
-        EnumWindows((window, data) => {
-            var text = new StringBuilder(512);
-            if (IsWindowVisible(window) && GetWindowText(window, text, 512) > 0) titles.Add(text.ToString());
-            return true;
-        }, IntPtr.Zero);
-        return titles.ToArray();
-    }
-}
-'@
-function Test-WindowOpen($branch) {
-    # The default title is "<file> - <folder> [<container>] - Visual Studio Code".
-    $folder = [regex]::Escape(($branch -split '/')[-1])
-    [bool]([TtWindows]::Titles() -match "(^|- )$folder \[.*Visual Studio Code")
-}
-$script:aiWait = $null
-$aiTimer = New-Object Windows.Forms.Timer
-$aiTimer.Interval = 1000
-function Stop-AiWait {
-    $aiTimer.Stop()
-    if ($script:aiWait -and -not $script:aiWait.Process.HasExited) { $script:aiWait.Process.Kill() }
-    $script:aiWait = $null
-}
-function Start-AiWait($project, $uri, $ai) {
-    $extension = if ($ai -eq 'Claude Code') { 'Anthropic.claude-code' } else { 'GitHub.copilot-chat' }
-    $info = New-Object Diagnostics.ProcessStartInfo 'wsl.exe'
-    $info.Arguments = "-d $script:distroName --cd `"$scriptDir`" -- bash ./manage-projects.sh wait-extension $project $extension"
-    $info.UseShellExecute = $false; $info.CreateNoWindow = $true
-    $script:aiWait = @{ Process = [Diagnostics.Process]::Start($info); Uri = $uri; Ai = $ai }
-    $aiTimer.Start()
-    $log.AppendText("準備ができたら $ai を開きます。それまで、このランチャーを閉じないでください。`r`n")
-}
-function Open-Ai {
-    if (-not $script:aiWait -or -not $script:aiWait.Process.HasExited) { return }
-    $wait = $script:aiWait; $code = Get-CodePath
-    Stop-AiWait
-    if ($wait.Process.ExitCode -ne 0 -or -not $code) {
-        $log.AppendText("$($wait.Ai) を自動で開けませんでした。VS Code の中から開いてください。`r`n"); return
-    }
-    # Both commands go to the last active window, so bring the right one to the front first.
-    Start-Process $code -ArgumentList '--folder-uri', $wait.Uri
-    Start-Sleep -Milliseconds 1500
-    if ($wait.Ai -eq 'Claude Code') { Start-Process $code -ArgumentList '--open-url', 'vscode://anthropic.claude-code/open' }
-    else { Start-Process (Join-Path (Split-Path $code) 'bin\code.cmd') -ArgumentList 'chat', '--reuse-window' -WindowStyle Hidden }
-    $log.AppendText("$($wait.Ai) を開きました。`r`n")
-}
-# Remembers the choice on this PC.
-$aiFile = Join-Path $env:APPDATA 'tokotachi-launcher\ai.txt'
-function Read-Ai {
-    $saved = if (Test-Path $aiFile) { ([IO.File]::ReadAllText($aiFile)).Trim() }
-    $aiList.SelectedIndex = [Math]::Max(0, $aiList.Items.IndexOf("$saved"))
-}
-function Save-Ai {
-    [void](New-Item -ItemType Directory -Force (Split-Path $aiFile))
-    [IO.File]::WriteAllText($aiFile, $aiList.SelectedItem)
 }
 
 function Add-Branch($project, $branch) {
@@ -472,8 +397,7 @@ function Confirm-Delete($name, $check, $summary, [switch]$AlwaysType) {
         if ($notes) { $text += "`n・AI が書いた、未整理の知識メモ: $notes 件" }
         if ($matters) { $text += "`n・AI が書いた、未整理の「後で決めること」: $matters 件" }
         if ($notes + $matters) {
-            $text += "`n`nメモを残すには、削除をやめて、AI に次のように頼みます。`n" +
-                "「未整理の遠方知識と知識DBを体系化して、`n　コミットと push をして」"
+            $text += "`n`nメモを残すには、削除をやめて、VS Code の Tokotachi メニューで`n「知識メモを整理してコミットする」を選びます。"
         }
     } else { $text += "`n未コミット、未 push の作業と、未整理の知識メモは、見つかりませんでした。" }
     if (-not $risky -and -not $AlwaysType) { return Confirm-Action "$text`n`n削除しますか？" }
@@ -736,9 +660,6 @@ $branchList.Add_Format({ if ("$($projectList.SelectedItem)/$($_.ListItem)" -in $
 $branchList.Add_SelectedIndexChanged({ Update-Buttons })
 $branchList.Add_DoubleClick({ Open-Branch })
 $open.Add_Click({ Open-Branch })
-$aiTimer.Add_Tick({ Open-Ai })
-Read-Ai
-$aiList.Add_SelectionChangeCommitted({ Save-Ai })
 $addMenu = New-Object Windows.Forms.ContextMenuStrip
 $addMenu.Font = $form.Font
 $addMenu.Items.Add('GitHub から選ぶ（すでにあるプロジェクト）...').Add_Click({ Add-RemoteProject 'GitHub' })
@@ -762,7 +683,6 @@ $newVersion.Add_LinkClicked({ Get-NewVersion })
 $refresh.Add_Click({ Update-List; Remove-MergedBranches })
 $form.Add_Shown({ Start-VersionCheck; if (Get-Distro) { Update-List; Remove-MergedBranches } else { Update-Buttons; Show-Setup } })
 $form.Add_FormClosing({ if ($script:busy) { $_.Cancel = $true; Show-Message '処理が終わるまでお待ちください。' } })
-$form.Add_FormClosed({ Stop-AiWait })
 
 # Dot-source this file to test the functions without showing the window.
 if ($MyInvocation.InvocationName -ne '.') { [void]$form.ShowDialog() }
