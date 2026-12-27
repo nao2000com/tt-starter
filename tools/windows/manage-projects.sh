@@ -391,6 +391,32 @@ find_outdated_rules() {
   done
 }
 
+# Prints how a project uses the common rules, only from what is on this PC:
+# own, used or none; the source; the day of the check; a branch with a change that is not in
+# main yet; and "behind" when origin/main has a newer change than the local main.
+rules_state() {
+  local root="$1" mark=shared/common-rules/.source.json kind=none url=- day=- pending=- behind=- main time branch newest
+  if [ -f "$root/rules/tt-rules.json" ]; then kind=own
+  elif [ -f "$root/$mark" ]; then
+    kind=used
+    url="$(sed -n 's/^  "url": "\([^"]*\)",$/\1/p' "$root/$mark" | head -n 1)"
+    day="$(sed -n 's/^  "checkedAt": "\([0-9-]*\)T.*$/\1/p' "$root/$mark" | head -n 1)"
+  fi
+  # The time of the last change tells also after a squash which side is newer.
+  changed() { git -C "$root" log -1 --format=%ct "$1" -- "$mark" 2>/dev/null || true; }
+  main="$(changed refs/heads/main)"; main="${main:-0}"
+  time="$(changed refs/remotes/origin/main)"
+  if [ "${time:-0}" -gt "$main" ]; then behind=behind; main="$time"; fi
+  newest="$main"
+  for branch in "$root"/work/update-common-rules-*/ "$root"/work/stop-common-rules/; do
+    [ -e "$branch/.git" ] || continue
+    branch="${branch%/}"; branch="${branch##*/}"
+    time="$(changed "refs/heads/$branch")"
+    if [ "${time:-0}" -gt "$newest" ]; then newest="$time"; pending="$branch"; fi
+  done
+  printf 'rules\t%s\t%s\t%s\t%s\t%s\t%s\n' "${root##*/}" "$kind" "${url:--}" "${day:--}" "$pending" "$behind"
+}
+
 case "$command" in
   list)
     printf 'src\t%s\ngitlab\t%s\n' "$src" "$gitlab"
@@ -399,6 +425,7 @@ case "$command" in
       [ -d "$path/.git" ] && [ -f "$path/.devcontainer/devcontainer.json" ] || continue
       url="$(git -C "$path" remote get-url origin 2>/dev/null || true)"
       printf 'project\t%s\t%s\n' "$name" "${url%.git}"
+      rules_state "$path"
       [ -d "$path/work" ] || continue
       find "$path/work" -mindepth 2 -maxdepth 4 -name .git -type f \
         -exec grep -qE '/\.git/worktrees/[^/]+$' {} \; -printf '%h\n' | sort |
@@ -583,6 +610,8 @@ case "$command" in
     found="$(in_project bash -c "$(declare -f merged_requests count_notes find_merged)"'; find_merged "$1"' _ "$branch")"
     [[ "$found" == merged* ]] || fail "状態が変わったか、確認できないため、削除しませんでした: $branch"
     in_project bash -euc 'tt delete "$1" --force --yes; test ! -e "work/$1"' _ "$branch"
+    # So that the list can tell that main has something new.
+    in_project timeout 30 git fetch -q origin main 2>/dev/null || true
     echo "マージ済みのブランチを片付けました: $project / $branch"
     ;;
   update-project)
@@ -655,11 +684,6 @@ case "$command" in
     if grep -qx 'verdict=ok' <<<"$result"; then
       echo "protected=$(rules_protected "$service")"
     else report_rules "$service"; fi
-    ;;
-  rules-status)
-    check_names; check_project; prepare_image; require_login "$(project_service)"
-    in_project timeout 60 git fetch -q origin main || fail "main の最新の状態を調べられませんでした。"
-    rules_cache=; with_checker -v "$dir:/project" "$image" node /checker/rules.js status /project
     ;;
   rules-news)
     # Only informs, like "merged".

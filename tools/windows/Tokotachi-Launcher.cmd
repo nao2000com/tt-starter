@@ -410,6 +410,32 @@ find_outdated_rules() {
   done
 }
 
+# Prints how a project uses the common rules, only from what is on this PC:
+# own, used or none; the source; the day of the check; a branch with a change that is not in
+# main yet; and "behind" when origin/main has a newer change than the local main.
+rules_state() {
+  local root="$1" mark=shared/common-rules/.source.json kind=none url=- day=- pending=- behind=- main time branch newest
+  if [ -f "$root/rules/tt-rules.json" ]; then kind=own
+  elif [ -f "$root/$mark" ]; then
+    kind=used
+    url="$(sed -n 's/^  "url": "\([^"]*\)",$/\1/p' "$root/$mark" | head -n 1)"
+    day="$(sed -n 's/^  "checkedAt": "\([0-9-]*\)T.*$/\1/p' "$root/$mark" | head -n 1)"
+  fi
+  # The time of the last change tells also after a squash which side is newer.
+  changed() { git -C "$root" log -1 --format=%ct "$1" -- "$mark" 2>/dev/null || true; }
+  main="$(changed refs/heads/main)"; main="${main:-0}"
+  time="$(changed refs/remotes/origin/main)"
+  if [ "${time:-0}" -gt "$main" ]; then behind=behind; main="$time"; fi
+  newest="$main"
+  for branch in "$root"/work/update-common-rules-*/ "$root"/work/stop-common-rules/; do
+    [ -e "$branch/.git" ] || continue
+    branch="${branch%/}"; branch="${branch##*/}"
+    time="$(changed "refs/heads/$branch")"
+    if [ "${time:-0}" -gt "$newest" ]; then newest="$time"; pending="$branch"; fi
+  done
+  printf 'rules\t%s\t%s\t%s\t%s\t%s\t%s\n' "${root##*/}" "$kind" "${url:--}" "${day:--}" "$pending" "$behind"
+}
+
 case "$command" in
   list)
     printf 'src\t%s\ngitlab\t%s\n' "$src" "$gitlab"
@@ -418,6 +444,7 @@ case "$command" in
       [ -d "$path/.git" ] && [ -f "$path/.devcontainer/devcontainer.json" ] || continue
       url="$(git -C "$path" remote get-url origin 2>/dev/null || true)"
       printf 'project\t%s\t%s\n' "$name" "${url%.git}"
+      rules_state "$path"
       [ -d "$path/work" ] || continue
       find "$path/work" -mindepth 2 -maxdepth 4 -name .git -type f \
         -exec grep -qE '/\.git/worktrees/[^/]+$' {} \; -printf '%h\n' | sort |
@@ -602,6 +629,8 @@ case "$command" in
     found="$(in_project bash -c "$(declare -f merged_requests count_notes find_merged)"'; find_merged "$1"' _ "$branch")"
     [[ "$found" == merged* ]] || fail "状態が変わったか、確認できないため、削除しませんでした: $branch"
     in_project bash -euc 'tt delete "$1" --force --yes; test ! -e "work/$1"' _ "$branch"
+    # So that the list can tell that main has something new.
+    in_project timeout 30 git fetch -q origin main 2>/dev/null || true
     echo "マージ済みのブランチを片付けました: $project / $branch"
     ;;
   update-project)
@@ -674,11 +703,6 @@ case "$command" in
     if grep -qx 'verdict=ok' <<<"$result"; then
       echo "protected=$(rules_protected "$service")"
     else report_rules "$service"; fi
-    ;;
-  rules-status)
-    check_names; check_project; prepare_image; require_login "$(project_service)"
-    in_project timeout 60 git fetch -q origin main || fail "main の最新の状態を調べられませんでした。"
-    rules_cache=; with_checker -v "$dir:/project" "$image" node /checker/rules.js status /project
     ;;
   rules-news)
     # Only informs, like "merged".
@@ -824,7 +848,7 @@ RUN if [ -d /tmp/tokotachi-menu ]; then \
     fi
 '@
     'version.txt' = @'
-0.11.0
+0.12.0
 '@
     'check.js' = @'
 // Checks the form of shared rules and looks for things that do not belong in them.
@@ -1351,7 +1375,7 @@ function Update-Certificates {
     if ($text) { [IO.File]::WriteAllText($file, $text) } elseif (Test-Path $file) { Remove-Item $file }
 }
 Update-Certificates
-$script:items = @(); $script:merged = @(); $script:srcDir = ''; $script:gitlab = ''; $script:busy = $false
+$script:items = @(); $script:merged = @(); $script:outdated = @(); $script:srcDir = ''; $script:gitlab = ''; $script:busy = $false
 
 function New-Control($type, $parent, $x, $y, $w, $h, $text = '') {
     $c = New-Object "Windows.Forms.$type"
@@ -1360,7 +1384,7 @@ function New-Control($type, $parent, $x, $y, $w, $h, $text = '') {
 }
 
 $form = New-Object Windows.Forms.Form
-$form.Text = "$appTitle $version"; $form.ClientSize = '640,500'; $form.StartPosition = 'CenterScreen'
+$form.Text = "$appTitle $version"; $form.ClientSize = '640,552'; $form.StartPosition = 'CenterScreen'
 $form.FormBorderStyle = 'FixedSingle'; $form.MaximizeBox = $false
 $form.Font = New-Object Drawing.Font('Yu Gothic UI', 10)
 
@@ -1373,19 +1397,23 @@ $deleteProject = New-Control Button $form 88 244 142 32 'プロジェクトを�
 $openWeb = New-Control Button $form 236 244 70 32 'GitHub'
 $addBranch = New-Control Button $form 334 244 142 32 '追加...'
 $deleteBranch = New-Control Button $form 482 244 142 32 'ブランチを削除'
-$open = New-Control Button $form 16 292 290 44 'VS Code で開く'
-$updateProject = New-Control Button $form 334 292 142 44 '開発環境を更新'
-$rules = New-Control Button $form 482 292 142 44 '共通ルール...'
+$rulesText = New-Control Label $form 16 290 470 22
+$rulesNote = New-Control Label $form 16 312 470 22
+$rulesText.AutoEllipsis = $true; $rulesNote.AutoEllipsis = $true
+$rulesMain = New-Control Button $form 494 294 130 32
+$rulesStop = New-Control Button $form 512 294 112 32 '外す...'
+$open = New-Control Button $form 16 344 290 44 'VS Code で開く'
+$updateProject = New-Control Button $form 334 344 290 44 '開発環境を更新'
 $open.Font = New-Object Drawing.Font('Yu Gothic UI', 12, [Drawing.FontStyle]::Bold)
-$log = New-Control TextBox $form 16 350 608 90
+$log = New-Control TextBox $form 16 402 608 90
 $log.Multiline = $true; $log.ReadOnly = $true; $log.ScrollBars = 'Vertical'
-$progress = New-Control ProgressBar $form 16 456 134 22
+$progress = New-Control ProgressBar $form 16 508 134 22
 $progress.Style = 'Marquee'; $progress.Visible = $false
-$setup = New-Control Button $form 160 450 168 32 'セットアップ確認'
-$shortcut = New-Control Button $form 334 450 186 32 'デスクトップに置く'
-$refresh = New-Control Button $form 526 450 98 32 '再読み込み'
+$setup = New-Control Button $form 160 502 168 32 'セットアップ確認'
+$shortcut = New-Control Button $form 334 502 186 32 'デスクトップに置く'
+$refresh = New-Control Button $form 526 502 98 32 '再読み込み'
 
-$newVersion = New-Control LinkLabel $form 16 492 608 24
+$newVersion = New-Control LinkLabel $form 16 544 608 24
 $newVersion.Visible = $false
 
 function Show-Message($text, $icon = 'Information') {
@@ -1436,9 +1464,51 @@ function Set-Busy([bool]$busy) {
 function Update-Buttons {
     $hasProject = -not $script:busy -and $null -ne $projectList.SelectedItem
     $hasBranch = $hasProject -and $null -ne $branchList.SelectedItem
-    foreach ($c in $deleteProject, $openWeb, $addBranch, $updateProject, $rules) { $c.Enabled = $hasProject }
+    foreach ($c in $deleteProject, $openWeb, $addBranch, $updateProject, $rulesMain, $rulesStop) { $c.Enabled = $hasProject }
     foreach ($c in $deleteBranch, $open) { $c.Enabled = $hasBranch }
     $openWeb.Text = Get-Service $projectList.SelectedItem
+    Update-Rules
+}
+# The common rules of the chosen project.
+function Get-RulesState($project) {
+    $row = $script:items | Where-Object { $_.Kind -eq 'rules' -and $_.Project -eq $project } | Select-Object -First 1
+    if (-not $row) { return }
+    $url, $day, $branch, $behind = $row.More | ForEach-Object { if ($_ -eq '-') { '' } else { $_ } }
+    $base = if ((Get-Service $project) -eq 'GitLab') { "$script:gitlab/" } else { 'https://github.com/' }
+    # Only a repository on the service of the project can be updated from here.
+    $repository = if ($url.StartsWith($base)) { $url.Substring($base.Length) } else { '' }
+    [pscustomobject]@{
+        Kind = $row.Value; Day = $day; Branch = $branch; Repository = $repository
+        Source = if ($repository) { $repository } elseif ($url) { $url } else { '取り込み元が不明' }
+        # Merged on the server, but main on this PC is still the old one.
+        Behind = $behind -or ($branch -and "$project/$branch" -in $script:merged)
+    }
+}
+# Shows the state of the common rules and only the buttons that make sense for it.
+function Update-Rules {
+    $state = Get-RulesState $projectList.SelectedItem
+    $main = ''; $stop = $false
+    if (-not $state) { $text = '' }
+    elseif ($state.Kind -eq 'own') { $text = "共通ルール: このプロジェクトで書いています`nほかのプロジェクトに配るためのルールです" }
+    else {
+        $used = $state.Kind -eq 'used'
+        $text = if ($used) { "共通ルール: $($state.Source)" } else { '共通ルール: 使っていません' }
+        if ($state.Behind) { $text += "`nmain で変更されました。「開発環境を更新」で反映します" }
+        elseif ($state.Branch) {
+            $what = if ($state.Branch -eq 'stop-common-rules') { '取り外し' } elseif ($used) { '更新' } else { '適用' }
+            $text += "`n${what}の取り込み待ち（main に入ると反映されます）"; $main = 'ブランチを開く'
+        } elseif ($used) {
+            $stop = $true
+            if ($projectList.SelectedItem -in $script:outdated) { $text += "`n新しい版があります"; $main = '更新する...' }
+            elseif ($state.Day) { $text += "`n$($state.Day) に検査した版" }
+        } else { $text += "`n会社やチームの決まりを AI に守らせることができます（任意）"; $main = '適用する...' }
+    }
+    # Separate lines, so that a long name does not push the state out of sight.
+    $rulesText.Text, $rulesNote.Text = ($text + "`n") -split "`n" | Select-Object -First 2
+    $rulesMain.Text = $main; $rulesMain.Visible = [bool]$main; $rulesStop.Visible = $stop
+    $rulesMain.Left = if ($stop) { 376 } else { 494 }
+    $rulesText.Width = $(if ($main) { $rulesMain.Left } elseif ($stop) { $rulesStop.Left } else { 624 }) - 24
+    $rulesNote.Width = $rulesText.Width
 }
 
 # Reads the registry because wsl.exe may offer an installation when WSL is missing.
@@ -1558,7 +1628,7 @@ function Update-List($project, $branch) {
     $result = Invoke-Backend @('list') -Quiet
     if ($result.Code -ne 0) { Show-Message ("一覧を取得できませんでした。`n`n" + ($result.Lines -join "`n")) 'Error'; return }
     $script:items = @($result.Lines | ForEach-Object {
-        $f = $_ -split "`t"; [pscustomobject]@{ Kind = $f[0]; Project = $f[1]; Value = $f[2] }
+        $f = $_ -split "`t"; [pscustomobject]@{ Kind = $f[0]; Project = $f[1]; Value = $f[2]; More = @($f | Select-Object -Skip 3) }
     })
     $script:srcDir = ($script:items | Where-Object Kind -eq 'src').Project
     $script:gitlab = "$(($script:items | Where-Object Kind -eq 'gitlab').Project)"
@@ -1737,27 +1807,13 @@ function Get-CheckedRules($service, $repository, $project) {
     $text += if (Get-Value $result 'changed') { "`n`n今との違い（- は消える行、+ は加わる行）:" } else { "`n`n取り込む内容:" }
     if (Show-TextDialog '共通ルールの確認' $text ((Get-Values $result 'text') -join "`n") '取り込む') { $commit }
 }
-# Adds, updates or removes the common rules of the project. Each change gets its own branch.
-function Show-Rules {
-    $p = $projectList.SelectedItem; $service = Get-Service $p
-    $status = Invoke-Action @('rules-status', $p)
-    if (-not $status) { return }
-    $next = "`n`nVS Code の Tokotachi メニューで「main への取り込みを依頼する」を選ぶと、ほかの人にも届きます。`n`n今、VS Code で開きますか？"
-    if ((Get-Value $status 'used') -eq 'yes') {
-        $base = if ($service -eq 'GitLab') { "$script:gitlab/" } else { 'https://github.com/' }
-        $url = Get-Value $status 'url'
-        $text = "$p は、共通ルールを使っています。`n`n取り込み元: $url`n版: $((Get-Value $status 'commit') -replace '^(.{12}).*', '$1')`n検査した日: $(Get-Value $status 'checked')"
-        if ((Get-Value $status 'modified') -eq 'yes') { $text += "`n`n【注意】このプロジェクトの中で、共通ルールが直接直されています。" }
-        $update = '新しい版を調べて更新する'; $stop = '使うのをやめる'
-        $v = Show-InputDialog '共通ルール' $text -lists @{ Label = 'すること'; Items = $update, $stop }
-        if (-not $v) { return }
-        if ($v[-1] -eq $stop) {
-            if (-not (Confirm-Action "共通ルールを外すブランチ stop-common-rules を作ります。`nmain に取り込むまでは、今のままです。`n`nよいですか？")) { return }
-            $result = Invoke-Action @('stop-rules', $p); $done = '共通ルールを外したブランチを作りました。'
-        } else {
-            if (-not $url.StartsWith($base)) { Show-Message "取り込み元が、この PC で使う $service にありません。`n$url" 'Warning'; return }
-            $repository = $url.Substring($base.Length)
-        }
+# The button of the common rules: opens the waiting branch, or adds or updates the rules.
+function Set-Rules {
+    $p = $projectList.SelectedItem; $service = Get-Service $p; $state = Get-RulesState $p
+    if ($state.Branch) { $branchList.SelectedItem = $state.Branch; Open-Branch; return }
+    if ($state.Kind -eq 'used') {
+        if (-not $state.Repository) { Show-Message "取り込み元が、この PC で使う $service にありません。`n$($state.Source)" 'Warning'; return }
+        $repository = $state.Repository; $what = '更新した'
     } else {
         $found = Invoke-Action @('rules-repositories', $service.ToLower())
         if (-not $found) { return }
@@ -1767,26 +1823,35 @@ function Show-Rules {
                 "「共通ルールを書くプロジェクトとして作る」を選びます。`nほかの人が作ったものを使うには、そのリポジトリを読む権限が必要です。")
             return
         }
-        $v = Show-InputDialog '共通ルール' "$p に、組織の共通ルールを取り込みます。`n内容は、取り込む前に AI に送って検査します。" -lists @{ Label = '共通ルールのリポジトリ'; Items = $choices; Selected = (Get-Value $found 'lastrules') }
+        $v = Show-InputDialog '共通ルールを適用' "$p に、組織の共通ルールを取り込みます。`n内容は、取り込む前に AI に送って検査します。" -lists @{ Label = '共通ルールのリポジトリ'; Items = $choices; Selected = (Get-Value $found 'lastrules') }
         if (-not $v) { return }
-        $repository = $v[-1]
+        $repository = $v[-1]; $what = '適用した'
     }
-    if ($repository) {
-        $commit = Get-CheckedRules $service $repository $p
-        if ($commit -eq 'same') { Show-Message '共通ルールは最新です。'; return }
-        if (-not $commit) { return }
-        $result = Invoke-Action @('update-rules', $p, $service.ToLower(), $repository, $commit); $done = '共通ルールを入れたブランチを作りました。'
+    $commit = Get-CheckedRules $service $repository $p
+    if ($commit -eq 'same') {
+        $script:outdated = @($script:outdated | Where-Object { $_ -ne $p }); Update-Buttons
+        Show-Message '共通ルールは最新です。'; return
     }
-    if (-not $result) { Update-List $p; return }
-    $branch = Get-Value $result 'branch'
-    Update-List $p $branch
-    if (Confirm-Action "$done`n`nブランチ: $branch$next") { Open-Branch }
+    if ($commit) { Complete-Rules $p (Invoke-Action @('update-rules', $p, $service.ToLower(), $repository, $commit)) $what }
 }
-# Tells which projects can be updated. It never updates by itself.
+function Stop-Rules {
+    $p = $projectList.SelectedItem
+    $text = "$p で、共通ルールを使うのをやめます。`n`n外すためのブランチ stop-common-rules を作ります。main に取り込むまでは、今のままです。`n共通ルールのリポジトリは変わりません。`n`nよいですか？"
+    if (Confirm-Action $text) { Complete-Rules $p (Invoke-Action @('stop-rules', $p)) '外した' }
+}
+# Each change is in its own branch, which still has to go into main.
+function Complete-Rules($project, $result, $what) {
+    if (-not $result) { Update-List $project; return }
+    $branch = Get-Value $result 'branch'
+    Update-List $project $branch
+    if (Confirm-Action ("共通ルールを${what}ブランチを作りました。`n`nブランチ: $branch`n`nVS Code の Tokotachi メニューで「main への取り込みを依頼する」を選び、main に入ると反映されます。`n`n今、VS Code で開きますか？")) { Open-Branch }
+}
+# Finds the projects whose rules have a newer version. It never updates by itself.
 function Show-RulesNews {
-    foreach ($p in Get-Values (Invoke-Backend @('rules-news') -Quiet) 'outdated') {
-        $log.AppendText("$p の共通ルールに、新しい版があります。「共通ルール...」から更新できます。`r`n")
-    }
+    $script:outdated = @(Get-Values (Invoke-Backend @('rules-news') -Quiet) 'outdated')
+    foreach ($p in $script:outdated) { $log.AppendText("$p の共通ルールに、新しい版があります。`r`n") }
+    # The search also learned what is new in main.
+    Update-List $projectList.SelectedItem $branchList.SelectedItem
 }
 function New-Project($service) {
     $result = Invoke-Action @('owners', $service.ToLower())
@@ -1825,7 +1890,7 @@ function New-Project($service) {
         $log.AppendText("先に、共通ルールを AI に送って検査します: $repository`r`n")
         $commit = Get-CheckedRules $service $repository
         if ($commit) { $rulesArguments = 'use', $repository, $commit; $question += "`n`n共通ルール: $repository" }
-        else { $question += "`n`n【注意】共通ルールは取り込みません。あとから「共通ルール...」で追加できます。" }
+        else { $question += "`n`n【注意】共通ルールは取り込みません。あとから「適用する...」で追加できます。" }
     }
     if (-not (Confirm-Action $question)) { return }
     if (Invoke-Action (@('create-project', $v[0], $service.ToLower(), $v[2]) + $rulesArguments)) { Add-Branch $v[0] $v[1] } else { Update-List }
@@ -1875,6 +1940,7 @@ function Update-Project {
     if (-not (Confirm-Action $text)) { return }
     if (-not (Invoke-Action @('update-project', $p))) { return }
     Update-List $p $b
+    if ((Get-RulesState $p).Kind -eq 'used') { Show-RulesNews }
     if ($b) { Open-Branch } else { Show-Message '更新しました。次に開くときに、新しいコンテナを作ります。' }
 }
 # On GitHub, goes through the login page, because a private repository shows only "404" to a browser
@@ -1920,7 +1986,7 @@ function Show-NewVersion {
     if ($latest -notmatch '^\d+\.\d+\.\d+$' -or [version]$latest -le [version]$version) { return }
     $newVersion.Text = "新しい版 $latest があります（今は $version）。ここを押すと、入れ替え方を表示します。"
     $newVersion.Visible = $true
-    $form.ClientSize = '640,524'
+    $form.ClientSize = '640,576'
 }
 function Get-NewVersion {
     Show-Message ("ダウンロードのページと、今のランチャーがあるフォルダを開きます。`n`n1. ページの右上にあるダウンロードのボタンを押します。`n" +
@@ -2121,7 +2187,8 @@ $addBranch.Add_Click({
 $deleteBranch.Add_Click({ Remove-Branch })
 $deleteProject.Add_Click({ Remove-Project })
 $updateProject.Add_Click({ Update-Project })
-$rules.Add_Click({ Show-Rules })
+$rulesMain.Add_Click({ Set-Rules })
+$rulesStop.Add_Click({ Stop-Rules })
 $openWeb.Add_Click({ Open-Web })
 $setup.Add_Click({ Show-Setup })
 $shortcut.Add_Click({ New-DesktopShortcut })
