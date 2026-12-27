@@ -5,7 +5,7 @@
 - 開発環境（git、Go、Node.js、GitHub CLI、GitLab CLI、Claude Code、GitHub Copilot CLI、tt、Docker）は、コンテナにまとめてあります。
 - Tokotachi のファイルは入っていません。プロジェクトを作るときに、`tt` が公開元から最新のものを取得します。
 - プロジェクトの保存先は、GitHub と、社内などに立てた GitLab から選べます。
-- 作った背景と、できることの紹介: [スライド（PDF、15 枚）](https://github.com/nao2000com/tt-starter/blob/main/docs/introduction.pdf)
+- 作った背景と、できることの紹介: [スライド（15 枚）](https://github.com/nao2000com/tt-starter/blob/main/docs/introduction.md)
 - Windows 専用です。macOS や Linux では、[tt の公式の手順](https://github.com/axsh/tokotachi#readme) に従ってください。
 
 個人が作った非公式のもので、Tokotachi の開発元（axsh）や、Anthropic、GitHub、GitLab とは関係ありません。
