@@ -31,7 +31,7 @@ log="$(mktemp)"; trap 'rm -f "$log"' EXIT
 
 # The template and the checker are only for projects that hold common rules.
 if [ "${1:-}" = common-rules ]; then cp -r templates/common-rules/. .; else git rm -rq --ignore-unmatch tools/common-rules; fi
-git rm -rq --ignore-unmatch templates
+git rm -rq --ignore-unmatch templates docs/introduction.pdf
 # The license covers only the files of tt-starter, not the new project.
 if [ -f LICENSE ]; then git mv LICENSE .devcontainer/LICENSE; fi
 echo "Tokotachi の初期ファイルを用意しました。"
