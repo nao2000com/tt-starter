@@ -3,6 +3,7 @@
 このリポジトリのルールとスキルは、Claude Code と共通です。正本は `.claude/` にあり、ここには写しません。
 
 - 作業を始める前に、`AGENTS.md` と `.claude/rules/project-instructions.md` を読み、従う。
+- `.claude/rules/common-rules.md` があれば、必ず読む。組織の共通ルールの目次で、作業ごとに読む文書が書いてある。
 - 作業に合わせて、次も読んでから始める。
   - 計画を立てる: `.claude/rules/planning-rules.md`
   - コードを書く: `.claude/rules/coding-rules.md`、`.claude/rules/logging-rules.md`

@@ -3,7 +3,8 @@ const vscode = acquireVsCodeApi();
 const form = document.getElementById('form');
 // The texts and checks are kept for each task, also while the menu is hidden.
 const state = { task: 'next', inputs: {}, checks: {}, files: {}, ...vscode.getState() };
-let groups = []; let documents = []; let ai = 'claude';
+let groups = []; let documents = []; let conditions; let ai = 'claude';
+const applies = ({ when }) => !when || Boolean(conditions[when]);
 
 function element(name, properties = {}, ...children) {
   const created = Object.assign(document.createElement(name), properties);
@@ -20,7 +21,8 @@ function select(id, options, value, change) {
 }
 
 function render() {
-  const tasks = groups.flatMap((group) => group.tasks);
+  const shown = groups.filter(applies);
+  const tasks = shown.flatMap((group) => group.tasks);
   const task = tasks.find((candidate) => candidate.id === state.task) ?? tasks[0];
   state.task = task.id;
   const parts = [];
@@ -30,7 +32,7 @@ function render() {
     element('option', { value: 'copilot' }, 'GitHub Copilot'),
   ], ai, (value) => { ai = value; vscode.postMessage({ type: 'ai', ai }); }));
 
-  parts.push(element('label', { htmlFor: 'task' }, 'やること'), select('task', groups.map((group) =>
+  parts.push(element('label', { htmlFor: 'task' }, 'やること'), select('task', shown.map((group) =>
     element('optgroup', { label: group.group }, ...group.tasks.map((each) => element('option', { value: each.id }, each.label)))),
   task.id, (value) => { state.task = value; save(); render(); document.getElementById('task').focus(); }));
   parts.push(element('p', { className: 'help' }, task.help));
@@ -67,6 +69,7 @@ function render() {
   if (task.checks) {
     state.checks[task.id] ??= task.checks.flatMap((check, index) => (check.on ? [index] : []));
     for (const [index, check] of task.checks.entries()) {
+      if (!applies(check)) continue;
       const box = element('input', { type: 'checkbox', checked: state.checks[task.id].includes(index) });
       box.addEventListener('change', () => {
         state.checks[task.id] = state.checks[task.id].filter((each) => each !== index).concat(box.checked ? [index] : []);
@@ -82,8 +85,10 @@ function render() {
 }
 
 function send(type) {
+  const task = groups.flatMap((group) => group.tasks).find((each) => each.id === state.task);
+  const checks = (state.checks[state.task] ?? []).filter((index) => applies(task.checks[index]));
   vscode.postMessage({ type, choice: {
-    task: state.task, ai, file: document.getElementById('file')?.value, input: state.inputs[state.task], checks: state.checks[state.task],
+    task: state.task, ai, file: document.getElementById('file')?.value, input: state.inputs[state.task], checks,
   } });
 }
 form.addEventListener('submit', (event) => { event.preventDefault(); send('open'); });
@@ -91,8 +96,9 @@ form.addEventListener('click', (event) => { if (event.target.id === 'copy') send
 
 window.addEventListener('message', ({ data }) => {
   if (data.type === 'menu') ({ groups, ai } = data);
-  if (data.type === 'documents') ({ documents } = data);
-  if (!groups.length) return;
+  if (data.type === 'documents') ({ documents, conditions } = data);
+  // Both are needed: a choice that seems not to apply would be forgotten.
+  if (!groups.length || !conditions) return;
   // Redrawing must not take the cursor away from someone who is typing.
   const active = document.activeElement?.id; const start = document.activeElement?.selectionStart;
   render();

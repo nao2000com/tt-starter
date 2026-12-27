@@ -58,7 +58,8 @@ $openWeb = New-Control Button $form 236 244 70 32 'GitHub'
 $addBranch = New-Control Button $form 334 244 142 32 '追加...'
 $deleteBranch = New-Control Button $form 482 244 142 32 'ブランチを削除'
 $open = New-Control Button $form 16 292 290 44 'VS Code で開く'
-$updateProject = New-Control Button $form 334 292 290 44 '開発環境を更新'
+$updateProject = New-Control Button $form 334 292 142 44 '開発環境を更新'
+$rules = New-Control Button $form 482 292 142 44 '共通ルール...'
 $open.Font = New-Object Drawing.Font('Yu Gothic UI', 12, [Drawing.FontStyle]::Bold)
 $log = New-Control TextBox $form 16 350 608 90
 $log.Multiline = $true; $log.ReadOnly = $true; $log.ScrollBars = 'Vertical'
@@ -77,18 +78,20 @@ function Show-Message($text, $icon = 'Information') {
 function Confirm-Action($text) {
     [Windows.Forms.MessageBox]::Show($form, $text, $appTitle, 'YesNo', 'Question') -eq 'Yes'
 }
-function Show-InputDialog($title, $message, [string[]]$labels, $value = '', $choiceLabel = '', [string[]]$choices = @()) {
+function Show-InputDialog($title, $message, [string[]]$labels, $value = '', $lists = @()) {
     $dialog = New-Object Windows.Forms.Form
     $dialog.Text = $title; $dialog.Font = $form.Font; $dialog.StartPosition = 'CenterParent'
     $dialog.FormBorderStyle = 'FixedDialog'; $dialog.MaximizeBox = $false; $dialog.MinimizeBox = $false
     $height = 24 + 22 * @($message -split "`n").Count
     [void](New-Control Label $dialog 16 12 428 $height $message)
     $y = $height + 16
-    # The chosen item is returned after the texts.
-    if ($choices) {
-        [void](New-Control Label $dialog 16 $y 428 22 $choiceLabel)
-        $list = New-Control ComboBox $dialog 16 ($y + 24) 428 28
-        $list.DropDownStyle = 'DropDownList'; $list.Items.AddRange($choices); $list.SelectedIndex = 0
+    # The chosen items are returned after the texts.
+    $combos = foreach ($list in $lists) {
+        [void](New-Control Label $dialog 16 $y 428 22 $list.Label)
+        $combo = New-Control ComboBox $dialog 16 ($y + 24) 428 28
+        $combo.DropDownStyle = 'DropDownList'; $combo.Items.AddRange([string[]]$list.Items)
+        $combo.SelectedIndex = [Math]::Max(0, [Array]::IndexOf([string[]]$list.Items, "$($list.Selected)"))
+        $combo
         $y += 62
     }
     $boxes = foreach ($label in $labels) {
@@ -96,14 +99,14 @@ function Show-InputDialog($title, $message, [string[]]$labels, $value = '', $cho
         New-Control TextBox $dialog 16 ($y + 24) 428 28
         $y += 62
     }
-    @($boxes)[0].Text = $value
+    if ($boxes) { @($boxes)[0].Text = $value }
     $ok = New-Control Button $dialog 254 ($y + 4) 90 32 'OK'; $ok.DialogResult = 'OK'
     $cancel = New-Control Button $dialog 354 ($y + 4) 90 32 'キャンセル'; $cancel.DialogResult = 'Cancel'
     $dialog.AcceptButton = $ok; $dialog.CancelButton = $cancel
     $dialog.ClientSize = New-Object Drawing.Size(460, ($y + 50))
     $result = $dialog.ShowDialog($form)
-    $values = @($boxes | ForEach-Object { $_.Text.Trim() })
-    if ($choices) { $values += $list.SelectedItem }
+    $values = @($boxes | Where-Object { $_ } | ForEach-Object { $_.Text.Trim() })
+    foreach ($combo in $combos) { $values += $combo.SelectedItem }
     $dialog.Dispose()
     if ($result -eq 'OK') { , $values }
 }
@@ -117,7 +120,7 @@ function Set-Busy([bool]$busy) {
 function Update-Buttons {
     $hasProject = -not $script:busy -and $null -ne $projectList.SelectedItem
     $hasBranch = $hasProject -and $null -ne $branchList.SelectedItem
-    foreach ($c in $deleteProject, $openWeb, $addBranch, $updateProject) { $c.Enabled = $hasProject }
+    foreach ($c in $deleteProject, $openWeb, $addBranch, $updateProject, $rules) { $c.Enabled = $hasProject }
     foreach ($c in $deleteBranch, $open) { $c.Enabled = $hasBranch }
     $openWeb.Text = Get-Service $projectList.SelectedItem
 }
@@ -209,8 +212,15 @@ function Start-GitLabLogin {
 # Same as Invoke-Backend, but asks for a login when needed and reports failures.
 function Invoke-Action([string[]]$arguments) {
     $result = Invoke-Backend $arguments
-    if ($result.Code -in 10, 12) {
-        if ($result.Code -eq 10) { Start-GitHubLogin } else { Start-GitLabLogin }
+    if ($result.Code -in 10, 12, 13) {
+        switch ($result.Code) {
+            10 { Start-GitHubLogin }
+            12 { Start-GitLabLogin }
+            13 {
+                if (-not (Confirm-Action "共通ルールの検査には、AI へのログインが必要です。`n`n今、Claude Code にログインしますか？`n`nGitHub Copilot で検査する場合は「いいえ」を押し、Copilot を使えるアカウントで GitHub にログインしてください。")) { return $null }
+                Invoke-Visible 'wsl.exe' "-d $script:distroName --cd `"$scriptDir`" -- bash ./manage-projects.sh login-ai"
+            }
+        }
         $result = Invoke-Backend $arguments
     }
     if ($result.Code -ne 0) {
@@ -360,13 +370,122 @@ function Add-RemoteProject($service) {
     if (-not $v -or -not (Test-Name $v[1] -Branch)) { return }
     if (Invoke-Action @('clone-project', $v[0], $service.ToLower())) { Add-Branch ($v[0] -split '/')[-1] $v[1] } else { Update-List }
 }
+# Shows a long text and lets the user go on or stop.
+function Show-TextDialog($title, $message, $text, $label) {
+    $dialog = New-Object Windows.Forms.Form
+    $dialog.Text = $title; $dialog.Font = $form.Font; $dialog.StartPosition = 'CenterParent'
+    $dialog.FormBorderStyle = 'FixedDialog'; $dialog.MaximizeBox = $false; $dialog.MinimizeBox = $false
+    $size = [Windows.Forms.TextRenderer]::MeasureText($message, $dialog.Font, (New-Object Drawing.Size(700, 0)), 'WordBreak')
+    $height = [Math]::Min($size.Height + 8, 330)
+    [void](New-Control Label $dialog 16 12 708 $height $message)
+    $box = New-Control TextBox $dialog 16 ($height + 20) 708 260
+    $box.Multiline = $true; $box.ReadOnly = $true; $box.ScrollBars = 'Both'; $box.WordWrap = -not $label; $box.MaxLength = 0
+    $box.Font = New-Object Drawing.Font('MS Gothic', 10); $box.Text = $text -replace "`r?`n", "`r`n"; $box.TabIndex = 9
+    $y = $height + 292
+    if ($label) {
+        $ok = New-Control Button $dialog 474 $y 130 32 $label; $ok.DialogResult = 'OK'
+        $cancel = New-Control Button $dialog 614 $y 110 32 'やめる'
+    } else {
+        $copy = New-Control Button $dialog 474 $y 130 32 'コピー'
+        $copy.Add_Click({ [Windows.Forms.Clipboard]::SetText($box.Text) })
+        $cancel = New-Control Button $dialog 614 $y 110 32 '閉じる'
+    }
+    $cancel.DialogResult = 'Cancel'; $dialog.CancelButton = $cancel; $dialog.ActiveControl = $cancel
+    $dialog.ClientSize = New-Object Drawing.Size(740, ($y + 46))
+    $result = $dialog.ShowDialog($form); $dialog.Dispose()
+    $result -eq 'OK'
+}
+# Checks the latest common rules and asks whether to use them. Returns the commit that was
+# checked, 'same' when the project already has it, or nothing.
+function Get-CheckedRules($service, $repository, $project) {
+    $result = Invoke-Action (@('check-rules', $service.ToLower(), $repository) + @($project | Where-Object { $_ }))
+    if (-not $result) { return }
+    $commit = Get-Value $result 'commit'; $verdict = Get-Value $result 'verdict'
+    $head = "取り込み元: $repository`n版: $($commit.Substring(0, 12))"
+    if ($verdict -ne 'ok') {
+        $text = "共通ルールを取り込みませんでした。`n`n$head`n検査の結果: $(Get-Value $result 'word')"
+        $issue = Get-Value $result 'issue'; $lines = Get-Values $result 'finding'
+        if ($issue) { $text += "`n`n共通ルールのリポジトリに課題を作って、管理者に知らせました。`n$issue" }
+        else {
+            $text += "`n`n課題を作れなかったため、管理者にはまだ伝わっていません。下の内容をコピーして、管理者に送ってください。"
+            $lines = Get-Values $result 'notice'
+        }
+        [void](Show-TextDialog '共通ルールの検査' $text ($lines -join "`n")); return
+    }
+    if ((Get-Value $result 'changed') -eq 'no' -and (Get-Value $result 'modified') -ne 'yes') { return 'same' }
+    $text = "検査では、問題は見つかりませんでした。内容を確かめてから取り込んでください。`n`n$head`n検査した AI: $(Get-Value $result 'ai')`n`n$(Get-Value $result 'summary')"
+    if ((Get-Value $result 'protected') -eq 'no') {
+        $text += "`n`n【注意】このリポジトリの main は保護されていません。変更できる人なら、だれでも確認なしでルールを変えられます。管理者に保護を頼んでください。"
+    }
+    if ((Get-Value $result 'modified') -eq 'yes') { $text += "`n`n【注意】このプロジェクトの中で、共通ルールが直接直されています。取り込むと、その変更は消えます。" }
+    $text += if (Get-Value $result 'changed') { "`n`n今との違い（- は消える行、+ は加わる行）:" } else { "`n`n取り込む内容:" }
+    if (Show-TextDialog '共通ルールの確認' $text ((Get-Values $result 'text') -join "`n") '取り込む') { $commit }
+}
+# Adds, updates or removes the common rules of the project. Each change gets its own branch.
+function Show-Rules {
+    $p = $projectList.SelectedItem; $service = Get-Service $p
+    $status = Invoke-Action @('rules-status', $p)
+    if (-not $status) { return }
+    $next = "`n`nVS Code の Tokotachi メニューで「main への取り込みを依頼する」を選ぶと、ほかの人にも届きます。`n`n今、VS Code で開きますか？"
+    if ((Get-Value $status 'used') -eq 'yes') {
+        $base = if ($service -eq 'GitLab') { "$script:gitlab/" } else { 'https://github.com/' }
+        $url = Get-Value $status 'url'
+        $text = "$p は、共通ルールを使っています。`n`n取り込み元: $url`n版: $((Get-Value $status 'commit') -replace '^(.{12}).*', '$1')`n検査した日: $(Get-Value $status 'checked')"
+        if ((Get-Value $status 'modified') -eq 'yes') { $text += "`n`n【注意】このプロジェクトの中で、共通ルールが直接直されています。" }
+        $update = '新しい版を調べて更新する'; $stop = '使うのをやめる'
+        $v = Show-InputDialog '共通ルール' $text -lists @{ Label = 'すること'; Items = $update, $stop }
+        if (-not $v) { return }
+        if ($v[-1] -eq $stop) {
+            if (-not (Confirm-Action "共通ルールを外すブランチ stop-common-rules を作ります。`nmain に取り込むまでは、今のままです。`n`nよいですか？")) { return }
+            $result = Invoke-Action @('stop-rules', $p); $done = '共通ルールを外したブランチを作りました。'
+        } else {
+            if (-not $url.StartsWith($base)) { Show-Message "取り込み元が、この PC で使う $service にありません。`n$url" 'Warning'; return }
+            $repository = $url.Substring($base.Length)
+        }
+    } else {
+        $found = Invoke-Action @('rules-repositories', $service.ToLower())
+        if (-not $found) { return }
+        $choices = @(Get-Values $found 'rules')
+        if (-not $choices) {
+            Show-Message ("$service に、使える共通ルールのリポジトリが見つかりませんでした。`n`n共通ルールは任意です。会社やチームで作る場合は、「追加...」の「$service に新しく作る」で、" +
+                "「共通ルールを書くプロジェクトとして作る」を選びます。`nほかの人が作ったものを使うには、そのリポジトリを読む権限が必要です。")
+            return
+        }
+        $v = Show-InputDialog '共通ルール' "$p に、組織の共通ルールを取り込みます。`n内容は、取り込む前に AI に送って検査します。" -lists @{ Label = '共通ルールのリポジトリ'; Items = $choices; Selected = (Get-Value $found 'lastrules') }
+        if (-not $v) { return }
+        $repository = $v[-1]
+    }
+    if ($repository) {
+        $commit = Get-CheckedRules $service $repository $p
+        if ($commit -eq 'same') { Show-Message '共通ルールは最新です。'; return }
+        if (-not $commit) { return }
+        $result = Invoke-Action @('update-rules', $p, $service.ToLower(), $repository, $commit); $done = '共通ルールを入れたブランチを作りました。'
+    }
+    if (-not $result) { Update-List $p; return }
+    $branch = Get-Value $result 'branch'
+    Update-List $p $branch
+    if (Confirm-Action "$done`n`nブランチ: $branch$next") { Open-Branch }
+}
+# Tells which projects can be updated. It never updates by itself.
+function Show-RulesNews {
+    foreach ($p in Get-Values (Invoke-Backend @('rules-news') -Quiet) 'outdated') {
+        $log.AppendText("$p の共通ルールに、新しい版があります。「共通ルール...」から更新できます。`r`n")
+    }
+}
 function New-Project($service) {
     $result = Invoke-Action @('owners', $service.ToLower())
     if (-not $result) { return }
     $owners = @(Get-Values $result 'owner')
     $group = if ($service -eq 'GitLab') { 'グループ' } else { '組織' }
+    $noRules = '使わない'; $ownRules = '共通ルールを書くプロジェクトとして作る'; $lastRules = ''
+    $rulesChoices = [ordered]@{}
+    foreach ($name in Get-Values $result 'rules') { $rulesChoices["使う: $name"] = $name }
+    if (Get-Value $result 'lastrules') { $lastRules = "使う: $(Get-Value $result 'lastrules')" }
     $which = if ($service -eq 'GitLab') { 'Maintainer 以上のグループ' } else { '作成できる組織' }
-    $v = Show-InputDialog '新しく作る' "ひな形から、新しい $service リポジトリを作ります。`nすでにあるプロジェクトに参加する場合は「$service から選ぶ」を使ってください。" 'プロジェクト名（例: zabbix-monitor）', $branchLabel -choiceLabel "作成先（自分のアカウントか、$which）" -choices $owners
+    $v = Show-InputDialog '新しく作る' "ひな形から、新しい $service リポジトリを作ります。`nすでにあるプロジェクトに参加する場合は「$service から選ぶ」を使ってください。" 'プロジェクト名（例: zabbix-monitor）', $branchLabel -lists @(
+        @{ Label = "作成先（自分のアカウントか、$which）"; Items = $owners }
+        @{ Label = '共通ルール（任意。会社やチームの決まりを AI に守らせるとき）'; Items = @($noRules) + $rulesChoices.Keys + $ownRules; Selected = $lastRules }
+    )
     if (-not $v -or -not (Test-Name $v[0]) -or -not (Test-Name $v[1] -Branch)) { return }
     $found = Invoke-Action @('find', $v[0], $service.ToLower())
     if (-not $found) { return }
@@ -381,8 +500,19 @@ function New-Project($service) {
         $question = "同じ名前のプロジェクトが、すでに $service にあります。`n`n$($same -join "`n")`n`n" +
             "これに参加する場合は「いいえ」を押し、「$service から選ぶ」を使ってください。`n`nつながりのない別のリポジトリ $name を、非公開で新しく作りますか？`n$readers"
     }
+    $rulesArguments = @()
+    if ($v[3] -eq $ownRules) {
+        $rulesArguments = @('common-rules')
+        $question += "`n`n組織の共通ルールを書くためのプロジェクトにします。書き方は、できたフォルダーの COMMON-RULES.md にあります。"
+    } elseif ($v[3] -ne $noRules) {
+        $repository = $rulesChoices[$v[3]]
+        $log.AppendText("先に、共通ルールを AI に送って検査します: $repository`r`n")
+        $commit = Get-CheckedRules $service $repository
+        if ($commit) { $rulesArguments = 'use', $repository, $commit; $question += "`n`n共通ルール: $repository" }
+        else { $question += "`n`n【注意】共通ルールは取り込みません。あとから「共通ルール...」で追加できます。" }
+    }
     if (-not (Confirm-Action $question)) { return }
-    if (Invoke-Action @('create-project', $v[0], $service.ToLower(), $v[2])) { Add-Branch $v[0] $v[1] } else { Update-List }
+    if (Invoke-Action (@('create-project', $v[0], $service.ToLower(), $v[2]) + $rulesArguments)) { Add-Branch $v[0] $v[1] } else { Update-List }
 }
 
 # Shows what would be lost. The name must be typed when anything exists only on this PC.
@@ -675,13 +805,14 @@ $addBranch.Add_Click({
 $deleteBranch.Add_Click({ Remove-Branch })
 $deleteProject.Add_Click({ Remove-Project })
 $updateProject.Add_Click({ Update-Project })
+$rules.Add_Click({ Show-Rules })
 $openWeb.Add_Click({ Open-Web })
 $setup.Add_Click({ Show-Setup })
 $shortcut.Add_Click({ New-DesktopShortcut })
 $versionTimer.Add_Tick({ Show-NewVersion })
 $newVersion.Add_LinkClicked({ Get-NewVersion })
-$refresh.Add_Click({ Update-List; Remove-MergedBranches })
-$form.Add_Shown({ Start-VersionCheck; if (Get-Distro) { Update-List; Remove-MergedBranches } else { Update-Buttons; Show-Setup } })
+$refresh.Add_Click({ Update-List; Remove-MergedBranches; Show-RulesNews })
+$form.Add_Shown({ Start-VersionCheck; if (Get-Distro) { Update-List; Remove-MergedBranches; Show-RulesNews } else { Update-Buttons; Show-Setup } })
 $form.Add_FormClosing({ if ($script:busy) { $_.Cancel = $true; Show-Message '処理が終わるまでお待ちください。' } })
 
 # Dot-source this file to test the functions without showing the window.

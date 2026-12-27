@@ -11,6 +11,7 @@ ARG NODE_VERSION=24.24.0
 ARG GH_VERSION=2.108.0
 ARG GLAB_VERSION=1.141.0
 ARG CLAUDE_CODE_VERSION=2.1.352
+ARG COPILOT_VERSION=1.0.129
 
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 
@@ -65,6 +66,9 @@ RUN f="tt_linux_$(dpkg --print-architecture).tar.gz"; \
     curl -fsSL "${base}/checksums.txt" | grep -F "${f}" | sha256sum -c -; \
     tar -xzf "${f}"; install -m 0755 "$(find . -type f -name tt | head -1)" /usr/local/bin/tt; \
     rm -rf /tmp/tt
+
+# GitHub Copilot CLI. Checks the common rules when Claude Code is not used.
+RUN npm install -g --no-fund --no-audit --ignore-scripts "@github/copilot@${COPILOT_VERSION}"; npm cache clean --force
 
 # Create the mount points first so that new named volumes are owned by vscode
 RUN install -d -o vscode -g vscode -m 0700 /home/vscode/.claude /home/vscode/.config \

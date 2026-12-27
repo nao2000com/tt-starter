@@ -23,6 +23,13 @@ async function findDocuments() {
     .map((each) => ({ path: each.path, kind: each.kind }));
 }
 
+// Some parts of the menu are only for projects that hold common rules, or that use them.
+async function findConditions() {
+  const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+  const exists = (name) => Boolean(root) && fs.access(path.join(root, name)).then(() => true, () => false);
+  return { ownsRules: await exists('rules/tt-rules.json'), usesRules: await exists('shared/common-rules/index.md') };
+}
+
 async function openAi(ai, text) {
   try {
     if (ai === 'copilot') {
@@ -59,10 +66,10 @@ class Menu {
 
     let sent;
     const sendDocuments = async () => {
-      const documents = await findDocuments();
-      if (JSON.stringify(documents) === sent) return;
-      sent = JSON.stringify(documents);
-      webview.postMessage({ type: 'documents', documents });
+      const message = { type: 'documents', documents: await findDocuments(), conditions: await findConditions() };
+      if (JSON.stringify(message) === sent) return;
+      sent = JSON.stringify(message);
+      webview.postMessage(message);
     };
     // VS Code did not report new files in a Dev Container reliably, so look again regularly.
     const timer = setInterval(() => { if (view.visible) sendDocuments(); }, 3000);

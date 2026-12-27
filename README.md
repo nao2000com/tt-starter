@@ -2,7 +2,7 @@
 
 [Tokotachi（tt）](https://github.com/axsh/tokotachi) と Claude Code / GitHub Copilot を、Windows の画面操作だけで、全員が同じ環境で使えるようにするものです。
 
-- 開発環境（git、Go、Node.js、GitHub CLI、GitLab CLI、Claude Code、tt、Docker）は、コンテナにまとめてあります。
+- 開発環境（git、Go、Node.js、GitHub CLI、GitLab CLI、Claude Code、GitHub Copilot CLI、tt、Docker）は、コンテナにまとめてあります。
 - Tokotachi のファイルは入っていません。プロジェクトを作るときに、`tt` が公開元から最新のものを取得します。
 - プロジェクトの保存先は、GitHub と、社内などに立てた GitLab から選べます。
 - Windows 専用です。macOS や Linux では、[tt の公式の手順](https://github.com/axsh/tokotachi#readme) に従ってください。
@@ -27,6 +27,7 @@
 | すでにあるプロジェクトに参加する | 左の **追加...** → **GitHub から選ぶ** か **GitLab から選ぶ**。先に GitHub の招待を承認するか、GitLab でメンバーに追加してもらいます |
 | ブランチを追加する | 右の **追加...**。最新の `main` から作ります |
 | 開発環境を最新にする | **開発環境を更新**。先に、そのプロジェクトの VS Code を閉じてください |
+| 会社やチームの共通ルールを使う | 新しく作るときに選ぶか、あとから **共通ルール...** で加えます（[説明](#共通ルール任意)） |
 | ブランチを PC から消す | **ブランチを削除**。マージ済みのものは、起動時と **再読み込み** のときに自動で探して確認します |
 | プロジェクトを PC から消す | **プロジェクトを削除**。フォルダ、全ブランチ、コンテナと、その中の Docker のデータを消します |
 
@@ -43,6 +44,29 @@
 - 作成先に選べるのは、Maintainer 以上の権限があるグループです。Developer では、GitLab の初期設定で最初の push が拒否されるためです。
 - GitHub にログインしていないと、プロジェクトを作れるのは、同じ回線の全員で合わせて 1 時間に数回までです。上限に達したら、GitHub にログインするか、時間をおいてください。
 - GitLab に対応する前に作ったプロジェクトは、開発コンテナから GitLab を使えません。
+
+### 共通ルール（任意）
+
+「基盤は Azure」「秘密の値は Key Vault」のような組織の決まりを 1 か所にまとめ、各プロジェクトの AI に守らせることができます。AI は目次を毎回読み、詳しい文書は、関係する作業のときだけ読みます。
+
+**ルールを用意する人**
+
+1. **追加...** → 新しく作る画面の「共通ルール」で **共通ルールを書くプロジェクトとして作る** を選びます。
+2. Tokotachi メニューの **ルールを相談しながら書く、直す** で書き、**配る前に検査する** で確かめて、`main` に取り込みます。
+3. `main` を保護し、変更できる人を絞ります。GitHub の無料プランでは、非公開リポジトリの `main` を保護できません。書き方と設定は、できたフォルダーの `COMMON-RULES.md` にあります。
+
+**ルールを使う人**
+
+- 新しく作るときは、同じ画面で共通ルールのリポジトリを選びます。読む権限があり、同じサービス（GitHub か GitLab）にあるものだけが出ます。
+- 作成済みのプロジェクトには、**共通ルール...** で追加、更新、中止ができます。変更は専用のブランチに入るので、`main` への取り込みを依頼してください。
+- 新しい版は、起動時と **再読み込み** のときにお知らせします。自動では入れません。
+
+**取り込む前の検査**
+
+- 取り込む前に、決まった項目の検査と、AI による検査をして、最後に人が内容を確かめます。検査した版だけを取り込めます。
+- **ルールの文章は、検査のために AI に送られます。** 使う AI は、ログイン中の Claude Code です。ログインしていなければ、GitHub Copilot を使います。
+- 問題が見つかると取り込まず、共通ルールのリポジトリに、あなたの名前で課題（Issue）を作って管理者に知らせます。作れないときは、送る文章を表示します。
+- 検査には見落としもあり、AI がルールに従わないこともあります。破ると困るものは、CI/CD やクラウドの設定でも止めてください。
 
 ## 作業の進め方
 
@@ -69,6 +93,7 @@ VS Code の左の **Tokotachi メニュー**（チェックリストのアイコ
 - 各ツールの版は [.devcontainer/Dockerfile](.devcontainer/Dockerfile) の `ARG` と、[.devcontainer/devcontainer.json](.devcontainer/devcontainer.json) の `features` で固定しています。
 - ランチャーは `tools/windows/open-project.ps1` と `manage-projects.sh` を直し、`tools/windows/build-launcher.sh` で 1 ファイルに作り直します。Dockerfile を変えたときも作り直してください。配るときは、先に `tools/windows/version.txt` の版を上げます。上げないと、お知らせが出ません。
 - Tokotachi メニューは、VS Code の拡張機能です。項目と文面は [.devcontainer/tokotachi-menu/menu.json](.devcontainer/tokotachi-menu/menu.json) で直します。コンテナを作るときに組み込むので、直したら **開発環境を更新** を押します。
+- 共通ルールの検査は `tools/common-rules/`、ひな形は `templates/common-rules/` にあります。検査もランチャーに組み込むので、直したら作り直してください。
 - tt-starter の変更は、作成済みのプロジェクトには自動で届きません。
 - 使う WSL は `-Distro <名前>` で、ひな形のリポジトリは WSL の環境変数 `TT_TEMPLATE` で変えられます。
 

@@ -33,6 +33,7 @@ HEADER
       embed manage-projects.sh manage-projects.sh
       embed Dockerfile ../../.devcontainer/Dockerfile
       embed version.txt version.txt
+      for name in check.js review.js rules.js; do embed "$name" "../common-rules/$name"; done
       echo '}'
     else
       printf '%s\n' "$line"

@@ -2,6 +2,8 @@
 # Prepares a new project made from tt-starter: fetches the initial files of Tokotachi
 # with tt and generates .claude/. Run it once, with a clean working tree:
 #   bash .devcontainer/setup-project.sh
+# With the argument "common-rules" it becomes a project that holds the common rules of an
+# organization.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
@@ -27,6 +29,9 @@ log="$(mktemp)"; trap 'rm -f "$log"' EXIT
 [ -f .claude/skills/create-specification/SKILL.md ] && [ -f .claude/rules/project-instructions.md ] ||
   { echo "Tokotachi のファイルがそろいませんでした。"; exit 1; }
 
+# The template and the checker are only for projects that hold common rules.
+if [ "${1:-}" = common-rules ]; then cp -r templates/common-rules/. .; else git rm -rq --ignore-unmatch tools/common-rules; fi
+git rm -rq --ignore-unmatch templates
 # The license covers only the files of tt-starter, not the new project.
 if [ -f LICENSE ]; then git mv LICENSE .devcontainer/LICENSE; fi
 echo "Tokotachi の初期ファイルを用意しました。"

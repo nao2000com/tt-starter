@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Backend of the Windows launcher. Runs in WSL and manages projects under ~/src.
 # Exit codes: 10 = GitHub login required, 11 = certificate of GitLab not trusted,
-# 12 = GitLab login required.
+# 12 = GitLab login required, 13 = login to an AI required.
 set -euo pipefail
 src="${TT_SRC_DIR:-$HOME/src}"
 template="${TT_TEMPLATE:-nao2000com/tt-starter}"
@@ -13,12 +13,16 @@ dockerfile="$here/Dockerfile"
 certificates="$here/windows-ca.crt"
 [ -s "$certificates" ] || certificates=
 image="tt-starter-tools:$(cat "$dockerfile" ${certificates:+"$certificates"} | sha256sum | cut -c1-12)"
+# The single-file launcher also places the checker of the common rules here.
+checker="$here"
+[ -f "$checker/rules.js" ] || checker="$(cd "$here/../common-rules" && pwd)"
+config="${XDG_CONFIG_HOME:-$HOME/.config}/tt-starter"
 command="${1:-}"; project="${2:-}"; branch="${3:-}"
 dir="$src/$project"
 
 # The GitLab of this PC: the URL, and "insecure" on the second line when the user
 # decided to ignore certificate errors.
-gitlab_file="${XDG_CONFIG_HOME:-$HOME/.config}/tt-starter/gitlab"
+gitlab_file="$config/gitlab"
 gitlab=; gitlab_mode=
 if [ -f "$gitlab_file" ]; then { read -r gitlab; read -r gitlab_mode; } <"$gitlab_file" || true; fi
 
@@ -116,7 +120,8 @@ require_login() {
 jq_tool() { docker run --rm -i "$image" jq "$@"; }
 
 # Prints every repository that the user can access, including invited and organization
-# ones: owner/name, and "project" when it can be opened with this launcher.
+# ones: owner/name, "project" when it can be opened with this launcher, and "rules" when it
+# holds common rules.
 github_repositories() {
   tools "$image" gh api graphql --paginate -f query='
     query($endCursor: String) { viewer { repositories(first: 100, after: $endCursor,
@@ -125,9 +130,11 @@ github_repositories() {
       orderBy: {field: PUSHED_AT, direction: DESC}) {
         pageInfo { hasNextPage endCursor }
         nodes { nameWithOwner isTemplate isArchived
-          object(expression: "HEAD:.devcontainer/devcontainer.json") { id } } } } }' \
+          object(expression: "HEAD:.devcontainer/devcontainer.json") { id }
+          rules: object(expression: "HEAD:rules/tt-rules.json") { id } } } } }' \
     --jq '.data.viewer.repositories.nodes[]
-      | [.nameWithOwner, if .object != null and (.isTemplate or .isArchived | not) then "project" else "other" end] | @tsv'
+      | [.nameWithOwner, if .object != null and (.isTemplate or .isArchived | not) then "project" else "other" end,
+         if .rules != null and (.isArchived | not) then "rules" else "-" end] | @tsv'
 }
 
 # The same for GitLab. Paths can have more than two parts because groups can be nested.
@@ -136,9 +143,10 @@ gitlab_repositories() {
     query($endCursor: String) { projects(membership: true, first: 50, after: $endCursor, sort: "latest_activity_desc") {
         pageInfo { hasNextPage endCursor }
         nodes { fullPath archived
-          repository { blobs(paths: [".devcontainer/devcontainer.json"]) { nodes { path } } } } } }' |
-    jq_tool -r '.data.projects.nodes[]
-      | [.fullPath, if (.repository.blobs.nodes // [] | length) > 0 and (.archived | not) then "project" else "other" end] | @tsv'
+          repository { blobs(paths: [".devcontainer/devcontainer.json", "rules/tt-rules.json"]) { nodes { path } } } } } }' |
+    jq_tool -r '.data.projects.nodes[] | [.repository.blobs.nodes[]?.path] as $paths
+      | [.fullPath, if ($paths | any(startswith(".devcontainer/"))) and (.archived | not) then "project" else "other" end,
+         if ($paths | any(startswith("rules/"))) and (.archived | not) then "rules" else "-" end] | @tsv'
 }
 
 # Prints the organizations or groups in which the user may create repositories.
@@ -245,6 +253,144 @@ find_merged() {
   done
 }
 
+# Prints the repositories with common rules, and the one that was chosen last.
+print_rules_repositories() {
+  local found name kind last=
+  found="$("${1}_repositories")" || fail "共通ルールのリポジトリを調べられませんでした。"
+  if [ -f "$config/rules-$1" ]; then read -r last <"$config/rules-$1" || true; fi
+  while IFS=$'\t' read -r name _ kind; do
+    [ "$kind" = rules ] && [[ "$name" =~ $repository_path ]] || continue
+    echo "rules=$name"
+    if [ "$name" = "$last" ]; then echo "lastrules=$name"; fi
+  done <<<"$found"
+}
+
+# Sets where the common rules come from. The commit is needed only to use rules that were checked.
+set_rules_source() {
+  rules_repository="$2"; rules_commit="$3"
+  [[ "$rules_repository" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*(/[A-Za-z0-9_][A-Za-z0-9_.-]*)+$ ]] || fail "使えないリポジトリ名です: $rules_repository"
+  [[ "$rules_commit" =~ ^([0-9a-f]{40,64})?$ ]] || fail "使えない版です: $rules_commit"
+  if [ "$1" = gitlab ]; then rules_url="$gitlab/$rules_repository"; else rules_url="https://github.com/$rules_repository"; fi
+  rules_cache="${XDG_CACHE_HOME:-$HOME/.cache}/tt-starter/common-rules/$(printf '%s' "$rules_url" | sha256sum | cut -c1-16)"
+  mkdir -p "$rules_cache"
+}
+
+# Runs a command with the checker, the AI login and the cache of the rules.
+with_checker() {
+  tools -v tt-starter-claude:/home/vscode/.claude -e CLAUDE_CONFIG_DIR=/home/vscode/.claude -e "TT_RULES_AI=${TT_RULES_AI:-}" \
+    -v "$checker:/checker:ro" ${rules_cache:+-v "$rules_cache:/cache"} "$@"
+}
+
+# Fetches the latest rules without checking anything out, and sets rules_commit.
+fetch_rules() {
+  rules_commit="$(with_checker "$image" bash -euc '
+    [ -d /cache/repo.git ] || git init -q --bare /cache/repo.git
+    timeout 60 git -C /cache/repo.git fetch -q --depth 1 --no-tags "$1.git" HEAD >&2
+    git -C /cache/repo.git rev-parse FETCH_HEAD' _ "$rules_url")" || return 1
+  [[ "$rules_commit" =~ ^[0-9a-f]{40,64}$ ]]
+}
+
+# Puts the checked rules into a folder of the project, given relative to it.
+import_rules() {
+  with_checker -v "$dir:/workspaces/$project" -w "/workspaces/$project/$1" "$image" bash -euc '
+    node /checker/rules.js import /cache "$1" "$2" .
+    log="$(mktemp)"
+    tt prompt update --target claude </dev/null >"$log" 2>&1 || { grep -iE "error" "$log" | head -n 5; exit 1; }
+    [ -f .claude/rules/common-rules.md ] || { echo "AI 用のルールを作れませんでした。"; exit 1; }' _ "$rules_commit" "$rules_url"
+}
+
+# Creates one issue for each version of the rules that did not pass, or prints the text
+# when that is not possible.
+report_rules() {
+  local text title url=
+  text="$(with_checker "$image" node /checker/rules.js issue /cache "$rules_commit")" || return 0
+  title="$(jq_tool -r .title <<<"$text")"
+  if [ "$1" = gitlab ]; then
+    local issues="projects/${rules_repository//\//%2F}/issues"
+    url="$(gitlab_api "$issues?in=title&per_page=100&search=${rules_commit:0:12}" 2>/dev/null |
+      jq_tool -r --arg title "$title" 'map(select(.title == $title)) | .[0].web_url // empty')" || url=
+    if [ -n "$url" ]; then echo "issue=$url"; return 0; fi
+    url="$(jq_tool -c '{title, description: .body}' <<<"$text" | tools -i "$image" timeout 60 glab api --hostname "${gitlab#*://}" \
+      --method POST -H 'Content-Type: application/json' --input - "$issues" 2>/dev/null | jq_tool -er .web_url)" || url=
+  else
+    url="$(tools "$image" gh api "repos/$rules_repository/issues?state=all&per_page=100" 2>/dev/null |
+      jq_tool -r --arg title "$title" 'map(select(.title == $title)) | .[0].html_url // empty')" || url=
+    if [ -n "$url" ]; then echo "issue=$url"; return 0; fi
+    url="$(tools -i "$image" timeout 60 gh api --method POST "repos/$rules_repository/issues" --input - <<<"$text" 2>/dev/null | jq_tool -er .html_url)" || url=
+  fi
+  if [ -n "$url" ]; then echo "issue=$url"; else jq_tool -r '"notice=\(.title)", (.body | split("\n")[] | "notice=\(.)")' <<<"$text"; fi
+}
+
+# Tells whether changes to the main branch of the rules are restricted.
+rules_protected() {
+  if [ "$1" = gitlab ]; then
+    gitlab_api "projects/${rules_repository//\//%2F}/repository/branches?per_page=100" 2>/dev/null |
+      jq_tool -r 'if any(.[]; .default and .protected) then "yes" else "no" end' || true
+  else
+    tools "$image" bash -c '
+      branch="$(gh api "repos/$1" --jq .default_branch)" || exit 0
+      [ "$(gh api "repos/$1/branches/$branch" --jq .protected)" = true ] && { echo yes; exit 0; }
+      count="$(gh api "repos/$1/rules/branches/$branch" --jq length)" || count=0
+      if [ "$count" -gt 0 ] 2>/dev/null; then echo yes; else echo no; fi' _ "$rules_repository" 2>/dev/null || true
+  fi
+}
+
+# Sets the address for commits, the same as the service uses for changes in the browser.
+find_email() {
+  if [ "$1" = gitlab ]; then
+    email="$(gitlab_api user | jq_tool -er '.commit_email // .email')"
+  else
+    email="$(tools "$image" gh api user --jq '"\(.id)+\(.login)@users.noreply.github.com"')"
+  fi
+}
+
+# Makes a branch, runs a function that changes its files, and commits the result.
+# Leaves no branch behind when something fails.
+rules_branch() {
+  local message="$2"; branch="$1"; shift 2
+  [ ! -e "$dir/work/$branch" ] || fail "前に作ったブランチ $branch があります。それを main に取り込むか、削除してください。"
+  if [ -n "$(in_project git ls-remote --heads origin "refs/heads/$branch")" ]; then
+    fail "同じ変更のブランチ $branch が、すでに保存先にあります。ほかの人が作業していないか確認してください。"
+  fi
+  in_project bash -euc 'tt create "$1" >/dev/null; test -e "work/$1/.git"' _ "$branch" || fail "ブランチを作れませんでした: $branch"
+  if ! "$@" "work/$branch" ||
+    ! in_project bash -euc '
+      cd "work/$1"; git -c core.safecrlf=false add -A
+      git -c user.name="$2" -c user.email="$3" commit -q -m "$4"' _ "$branch" "$owner" "$email" "$message"; then
+    in_project bash -c 'tt delete "$1" --force --yes' _ "$branch" >/dev/null 2>&1 || true
+    fail "変更できませんでした。作りかけのブランチは消しました。"
+  fi
+  echo "branch=$branch"
+}
+remove_rules() {
+  with_checker -v "$dir:/workspaces/$project" -w "/workspaces/$project/$1" "$image" bash -euc '
+    node /checker/rules.js remove .
+    tt prompt update --target claude </dev/null >/dev/null 2>&1
+    [ ! -e .claude/rules/common-rules.md ]'
+}
+
+# Runs inside the tools container. Prints the projects whose rules differ from the latest ones.
+find_outdated_rules() {
+  local root url state commit
+  declare -A latest
+  git init -q --bare /tmp/rules.git
+  for root in /workspaces/*/; do
+    root="${root%/}"
+    git -C "$root" fetch -q origin main 2>/dev/null </dev/null || continue
+    state="$(node /checker/rules.js status "$root")" || continue
+    url="$(sed -n 's/^url=//p' <<<"$state")"
+    [[ "$url" == https://github.com/* ]] || { [ -n "$TT_GITLAB" ] && [[ "$url" == "$TT_GITLAB"/* ]]; } || continue
+    if [ -z "${latest[$url]:-}" ]; then
+      latest[$url]=unknown
+      if git -C /tmp/rules.git fetch -q --depth 1 --no-tags "$url.git" HEAD 2>/dev/null </dev/null; then
+        commit="$(git -C /tmp/rules.git rev-parse FETCH_HEAD)"
+        latest[$url]="$(node /checker/rules.js hash /tmp/rules.git "$commit")"
+      fi
+    fi
+    if [ "${latest[$url]}" != unknown ] && ! grep -qx "imported=${latest[$url]}" <<<"$state"; then echo "outdated=${root##*/}"; fi
+  done
+}
+
 case "$command" in
   list)
     printf 'src\t%s\ngitlab\t%s\n' "$src" "$gitlab"
@@ -325,7 +471,7 @@ case "$command" in
   repositories)
     prepare_image; service="${project:-github}"; require_login "$service"
     found="$("${service}_repositories")" || fail "リポジトリを調べられませんでした。"
-    while IFS=$'\t' read -r name kind; do
+    while IFS=$'\t' read -r name kind _; do
       if [ "$kind" = project ]; then echo "repository=$name"; fi
     done <<<"$found"
     ;;
@@ -340,20 +486,27 @@ case "$command" in
     done <<<"${found,,}"
     ;;
   owners)
-    # The user comes first.
+    # The user comes first. Also prints the repositories with common rules, and the one used last.
     prepare_image; service="${project:-github}"; require_login "$service"
     echo "owner=$owner"
     found="$("${service}_owners")" || fail "作成先の組織やグループを調べられませんでした。"
     while read -r name; do
       if [[ "$name" =~ $repository_path ]]; then echo "owner=$name"; fi
     done <<<"$found"
+    print_rules_repositories "$service"
     ;;
   create-project)
-    # The fourth argument is the organization or group. The default is the user.
+    # The fourth argument is the organization or group. The default is the user. After it can follow
+    # "common-rules" to make a project that holds common rules, or "use" with the repository and
+    # the checked commit of the rules to put in.
     service="${branch:-github}"; branch=; check_names; target="${4:-}"
     [ -z "$target" ] || [[ "$target" =~ $repository_path ]] || fail "使えない作成先です: $target"
+    kind="${5:-}"; [[ "$kind" =~ ^(common-rules|use)?$ ]] || fail "不明な種類です: $kind"
     [ ! -e "$dir" ] || fail "$dir はすでにあります。"
     prepare_image; require_login "$service"
+    if [ "$kind" = use ]; then
+      set_rules_source "$service" "${6:-}" "${7:-}"; [ -n "$rules_commit" ] || fail "版が指定されていません。"
+    fi
     target="${target:-$owner}"; options=()
     if [ "$service" = gitlab ] && [ "$target" != "$owner" ]; then
       id="$(gitlab_api "groups/${target//\//%2F}?with_projects=false" | jq_tool -er .id)" || fail "グループが見つかりません: $target"
@@ -365,14 +518,11 @@ case "$command" in
     dir="$temporary/$project"
     tools -v "$temporary:/src" -w /src "$image" git clone -q --depth 1 "https://github.com/$template.git" "$project" ||
       fail "ひな形を取得できませんでした: $template"
-    in_project bash .devcontainer/setup-project.sh || fail "Tokotachi の初期ファイルを用意できませんでした。リポジトリはまだ作っていません。"
-    if [ "$service" = gitlab ]; then
-      email="$(gitlab_api user | jq_tool -er '.commit_email // .email')"
-    else
-      email="$(tools "$image" gh api user --jq '"\(.id)+\(.login)@users.noreply.github.com"')"
-    fi
+    in_project bash .devcontainer/setup-project.sh "${kind/#use/}" || fail "Tokotachi の初期ファイルを用意できませんでした。リポジトリはまだ作っていません。"
+    if [ "$kind" = use ]; then import_rules . || fail "共通ルールを取り込めませんでした。リポジトリはまだ作っていません。"; fi
+    find_email "$service"
     in_project bash -euc '
-      rm -rf .git; git init -q -b main; git add -A
+      rm -rf .git; git init -q -b main; git -c core.safecrlf=false add -A
       git -c user.name="$1" -c user.email="$2" commit -q -m "Initial commit"' _ "$owner" "$email"
     if [ "$service" = gitlab ]; then
       gitlab_api projects --method POST -f name="$project" -f path="$project" -f visibility=private "${options[@]}" >/dev/null ||
@@ -388,6 +538,7 @@ case "$command" in
     check_project; place_certificates
     in_project git push -q -u origin main ||
       fail "push に失敗しました。リポジトリと PC のフォルダは作成済みです: $dir"
+    mkdir -p "$config"; printf '%s\n' "${rules_repository:-}" >"$config/rules-$service"
     echo "プロジェクトを追加しました: $project"
     ;;
   clone-project)
@@ -476,6 +627,70 @@ case "$command" in
       unpushed=$(git rev-list --count --branches "${heads[@]}" --not --remotes)
       stash=$(git stash list | wc -l)
       printf "dirty=%s\nunpushed=%s\nstash=%s\nnotes=%s\nmatters=%s\n" "$dirty" "$unpushed" "$stash" "$notes" "$matters"'
+    ;;
+  rules-repositories)
+    prepare_image; service="${project:-github}"; require_login "$service"
+    print_rules_repositories "$service"
+    ;;
+  login-ai)
+    prepare_image; rules_cache=
+    echo "Claude Code にログインします。表示された URL をブラウザで開き、画面の案内に従ってください。"
+    with_checker -it "$image" claude auth login || { read -rp "ログインできませんでした。Enter を押すと閉じます。" _; exit 1; }
+    ;;
+  check-rules)
+    # Arguments: service, repository of the rules and, to compare with what it uses, a project.
+    # Prints the result. Rules that do not pass are reported to the administrators.
+    service="$project"; repository="$branch"; branch=; project="${4:-}"; dir="$src/$project"
+    options=()
+    if [ -n "$project" ]; then check_names; check_project; options=(-v "$dir:/project"); fi
+    prepare_image; require_login "$service"; set_rules_source "$service" "$repository" ""
+    echo "共通ルールを取得しています..."
+    fetch_rules || fail "共通ルールを取得できませんでした: $rules_url"
+    if [ -n "$project" ]; then in_project timeout 60 git fetch -q origin main || fail "main の最新の状態を調べられませんでした。"; fi
+    echo "安全か検査しています（1 分ほどかかることがあります）..."
+    code=0
+    result="$(with_checker "${options[@]}" "$image" node /checker/rules.js inspect /cache "$rules_commit" ${project:+/project})" || code=$?
+    if [ "$code" != 0 ]; then echo "$result"; exit "$code"; fi
+    printf '%s\n' "$result"
+    if grep -qx 'verdict=ok' <<<"$result"; then
+      echo "protected=$(rules_protected "$service")"
+    else report_rules "$service"; fi
+    ;;
+  rules-status)
+    check_names; check_project; prepare_image; require_login "$(project_service)"
+    in_project timeout 60 git fetch -q origin main || fail "main の最新の状態を調べられませんでした。"
+    rules_cache=; with_checker -v "$dir:/project" "$image" node /checker/rules.js status /project
+    ;;
+  rules-news)
+    # Only informs, like "merged".
+    docker image inspect "$image" >/dev/null 2>&1 || exit 0
+    mounts=()
+    for path in "$src"/*/; do
+      path="${path%/}"
+      [ -d "$path/.git" ] && [ -f "$path/shared/common-rules/.source.json" ] || continue
+      mounts+=(-v "$path:/workspaces/${path##*/}")
+    done
+    [ "${#mounts[@]}" -gt 0 ] || exit 0
+    rules_cache=
+    with_checker "${mounts[@]}" "$image" timeout 40 bash -c "$(declare -f find_outdated_rules); find_outdated_rules" 2>/dev/null || true
+    ;;
+  update-rules)
+    # Arguments: project, service, repository and checked commit of the rules.
+    # Changes only a new branch, so that the change goes through the usual review.
+    service="$branch"; branch=; check_names; check_project; prepare_image
+    set_rules_source "$service" "${4:-}" "${5:-}"; [ -n "$rules_commit" ] || fail "版が指定されていません。"
+    require_login "$(project_service)"; find_email "$(project_service)"
+    pull_main; place_certificates
+    rules_branch "update-common-rules-${rules_commit:0:8}" "Update the common rules to ${rules_commit:0:12}" import_rules
+    echo "共通ルールを入れたブランチを作りました: $branch"
+    ;;
+  stop-rules)
+    check_names; check_project; prepare_image; rules_cache=
+    require_login "$(project_service)"; find_email "$(project_service)"
+    pull_main; place_certificates
+    [ -d "$dir/shared/common-rules" ] || fail "このプロジェクトの main に、共通ルールはありません。"
+    rules_branch stop-common-rules "Stop using the common rules" remove_rules
+    echo "共通ルールを外したブランチを作りました: $branch"
     ;;
   delete-project)
     # Deletes only the local folder, its containers and the Docker data inside them.
