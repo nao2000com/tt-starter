@@ -33,7 +33,9 @@ function renderMerged() {
       element('li', {}, '新しいブランチを VS Code で開きます。')),
     ...(left ? [element('p', { className: 'help' }, 'マージのあとに加えた変更が残っています。引き継ぐと、このブランチに記録し、新しいブランチの AI に渡す文章をコピーします。')] : []),
     element('div', { className: 'buttons' }, element('button', { type: 'button', id: left ? 'carry' : 'close', className: 'wide' },
-      left ? '残りの変更を引き継ぐ' : 'VS Code を閉じる')));
+      left ? '残りの変更を引き継ぐ' : 'VS Code を閉じる')),
+    ...(merged.note ? [element('p', { className: 'missing' }, merged.note),
+      element('div', { className: 'buttons' }, element('button', { type: 'button', id: 'result' }, '自動処理の結果を開く'))] : []));
 }
 
 function render() {
@@ -115,7 +117,7 @@ form.addEventListener('submit', (event) => { event.preventDefault(); send('open'
 form.addEventListener('click', (event) => { 
   if (event.target.id === 'new') send('open', false);
   if (event.target.id === 'copy') send('copy');
-  if (['close', 'carry'].includes(event.target.id)) vscode.postMessage({ type: event.target.id });
+  if (['close', 'carry', 'result'].includes(event.target.id)) vscode.postMessage({ type: event.target.id });
 });
 
 window.addEventListener('message', ({ data }) => {

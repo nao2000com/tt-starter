@@ -64,7 +64,7 @@ async function openAi(ai, text, current) {
 }
 
 const steps = '1. この VS Code を閉じます。\n2. ランチャーで、右の「追加...」から新しいブランチを作ります。\n3. 新しいブランチを VS Code で開いて、作業を始めます。';
-const closeLabel = 'VS Code を閉じる'; const carryLabel = '残りの変更を引き継ぐ';
+const closeLabel = 'VS Code を閉じる'; const resultLabel = '自動処理の結果を開く'; const carryLabel = '残りの変更を引き継ぐ';
 const close = () => vscode.commands.executeCommand('workbench.action.closeWindow');
 
 // Watches whether the branch is merged, because later changes would not reach main.
@@ -77,24 +77,48 @@ class MergeWatch {
     this.checking = true;
     try {
       const { stdout } = await execFile('bash', ['.devcontainer/check-merged.sh'], { cwd: root, timeout: 40000 });
-      const { state = 'active', branch, base } = Object.fromEntries(stdout.trim().split('\n').map((line) => line.split(/=(.*)/s)));
-      const before = this.state;
-      Object.assign(this, { root, state, branch, base });
-      if (state !== before) this.changed.fire();
-      if (before === 'active' && state !== 'active') this.warn();
+      const { state = 'active', branch, base, pipeline = '', pipelineName, pipelineUrl } = Object.fromEntries(stdout.trim().split('\n').map((line) => line.split(/=(.*)/s)));
+      const before = { state: this.state, pipeline: this.pipeline };
+      Object.assign(this, { root, state, branch, base, pipeline, pipelineName, pipelineUrl });
+      if (state !== before.state || pipeline !== before.pipeline) this.changed.fire();
+      if (['ok', 'running'].includes(pipeline)) this.failure = undefined;
+      if (state === 'active') return;
+      // The workflows usually fail some minutes after the merge, so this is worth a second notice.
+      if (this.newFailure()) this.warned = 0;
+      if (this.newFailure() || before.state === 'active') this.warn();
     } catch (error) { console.error(error); } finally { this.checking = false; }
+  }
+
+  // What the workflows that the merge started are doing, or nothing when there is nothing to say.
+  note() {
+    if (this.pipeline === 'failed') {
+      return `【注意】マージ後の自動処理（${this.pipelineName}）が、失敗か中止になっています。結果を開いて原因を確かめ、やり直すか、新しいブランチで直してください。`;
+    }
+    return this.pipeline === 'running' ? `マージ後の自動処理（${this.pipelineName}）が、まだ終わっていません。終わったら、結果を確かめてください。` : '';
+  }
+
+  // Whether a failure was not shown yet.
+  newFailure() { return this.pipeline === 'failed' && this.failure !== this.pipelineUrl; }
+
+  openResult() {
+    if (/^https?:\/\//.test(this.pipelineUrl)) return vscode.env.openExternal(vscode.Uri.parse(this.pipelineUrl));
   }
 
   async warn() {
     if (this.state === 'active' || this.open || Date.now() - this.warned < 120000) return;
     this.open = true;
+    if (this.pipeline === 'failed') this.failure = this.pipelineUrl;
     const left = this.state === 'leftover';
     const answer = await vscode.window.showWarningMessage('このブランチでは、もう作業を続けられません。', { modal: true, detail:
       `${this.branch} は、main にマージ済みです。ここで変更しても、main には入りません。\n\n${steps}${
-        left ? `\n\nマージのあとに加えた変更が残っています。先に「${carryLabel}」を押してください。` : ''}` }, left ? carryLabel : closeLabel);
+        left ? `\n\nマージのあとに加えた変更が残っています。先に「${carryLabel}」を押してください。` : ''}${
+        this.note() && `\n\n${this.note()}`}` }, left ? carryLabel : closeLabel, ...(this.note() ? [resultLabel] : []));
     this.open = false; this.warned = Date.now();
     if (answer === closeLabel) await close();
     if (answer === carryLabel) await this.carry();
+    if (answer === resultLabel) await this.openResult();
+    // It failed while the notice was open.
+    if (!answer && this.newFailure()) { this.warned = 0; await this.warn(); }
   }
 
   // Records the rest in this branch. The AI of the new branch then takes it over from there.
@@ -140,7 +164,7 @@ class Menu {
 </html>`;
 
     let sent;
-    const sendMerged = () => webview.postMessage({ type: 'merged', state: this.watch.state, branch: this.watch.branch });
+    const sendMerged = () => webview.postMessage({ type: 'merged', state: this.watch.state, branch: this.watch.branch, note: this.watch.note() });
     const sendDocuments = async () => {
       const message = { type: 'documents', documents: await findDocuments(), conditions: await findConditions() };
       if (JSON.stringify(message) === sent) return;
@@ -165,6 +189,8 @@ class Menu {
           await openAi(message.choice.ai, compose(message.choice), message.current);
         } else if (message.type === 'close') {
           await close();
+        } else if (message.type === 'result') {
+          await this.watch.openResult();
         } else if (message.type === 'carry') {
           await this.watch.carry();
         } else if (message.type === 'copy') {

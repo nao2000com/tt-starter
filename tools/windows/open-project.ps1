@@ -333,11 +333,13 @@ function Remove-MergedBranches([switch]$Quiet) {
     $script:mergedWatch.Restart()
     if (-not $Quiet) { $log.AppendText("マージ済みのブランチを調べています...`r`n"); $script:asked = @() }
     $found = @((Invoke-Backend @('merged') -Quiet).Lines | Where-Object { $_ -match "^(merged|kept)`t" } | ForEach-Object {
-        $f = $_ -split "`t"; [pscustomobject]@{ Kept = $f[0] -eq 'kept'; Project = $f[1]; Branch = $f[2]; Ignored = @($f[3] -split '\|' | Where-Object { $_ }) }
+        $f = $_ -split "`t"; [pscustomobject]@{ Kept = $f[0] -eq 'kept'; Project = $f[1]; Branch = $f[2]; Ignored = @($f[3] -split '\|' | Where-Object { $_ })
+            Pipeline = $f[4]; Workflow = $f[5]; Key = "$($f[1])/$($f[2]) $($f[4] -replace 'ok')" }
     })
     $script:merged = @($found | ForEach-Object { "$($_.Project)/$($_.Branch)" })
-    $found = @($found | Where-Object { "$($_.Project)/$($_.Branch)" -notin $script:asked })
-    $script:asked += @($found | ForEach-Object { "$($_.Project)/$($_.Branch)" })
+    # Asks again when a workflow that was running has ended.
+    $found = @($found | Where-Object { $_.Key -notin $script:asked })
+    $script:asked += @($found | ForEach-Object Key)
     foreach ($m in $found | Where-Object Kept) {
         $log.AppendText("未整理の知識メモなどがあるため、片付けずに残します: $($m.Project) / $($m.Branch)`r`n")
     }
@@ -351,8 +353,16 @@ function Remove-MergedBranches([switch]$Quiet) {
             $text += "`n　　一緒に消える、git の対象外のもの: " + (($m.Ignored | Select-Object -First 5) -join '、')
             if ($m.Ignored.Count -gt 5) { $text += " ほか $($m.Ignored.Count - 5) 件" }
         }
+        if ($m.Pipeline -eq 'failed') { $text += "`n　　【注意】マージ後の自動処理（$($m.Workflow)）が、失敗か中止になっています" }
+        if ($m.Pipeline -eq 'running') { $text += "`n　　マージ後の自動処理（$($m.Workflow)）が、まだ終わっていません" }
     }
     if ($found.Count -gt 10) { $text += "`n・ほか $($found.Count - 10) つ" }
+    if ($found | Where-Object Pipeline -eq 'failed') {
+        $text += "`n`n自動処理が失敗していても、片付けて問題ありません。GitHub や GitLab の画面で原因を確かめ、やり直すか、新しいブランチで直してください。"
+    }
+    if ($found | Where-Object Pipeline -eq 'running') {
+        $text += "`n`n自動処理の結果を見てから片付けるときは「いいえ」を押してください。終わったあとにランチャーへ戻ると、もう一度聞きます。"
+    }
     $text += "`n`n内容は main に入っています。GitHub や GitLab 側は変わりません。`n先に、これらを開いている VS Code を閉じてください。"
     if (-not (Confirm-Action $text)) { return }
     foreach ($m in $found) { [void](Invoke-Action @('delete-merged', $m.Project, $m.Branch)) }

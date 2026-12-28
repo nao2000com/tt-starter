@@ -256,10 +256,31 @@ merged_requests() {
     path="${url#"$TT_GITLAB"/}"; path="${path%.git}"
     timeout 10 glab api --hostname "${TT_GITLAB#*://}" \
       "projects/${path//\//%2F}/merge_requests?state=merged&target_branch=main&per_page=100&source_branch=${1//\//%2F}" |
-      jq -r '.[] | select(.source_project_id == .target_project_id) | "\(.sha) refs/merge-requests/\(.iid)/head"'
+      jq -r '.[] | select(.source_project_id == .target_project_id)
+        | "\(.sha) refs/merge-requests/\(.iid)/head \(.merge_commit_sha // .squash_commit_sha // .sha)"'
   else
-    gh pr list --head "$1" --base main --state merged --json number,headRefOid,isCrossRepository \
-      --jq '.[] | select(.isCrossRepository | not) | "\(.headRefOid) refs/pull/\(.number)/head"'
+    gh pr list --head "$1" --base main --state merged --json number,headRefOid,mergeCommit,isCrossRepository \
+      --jq '.[] | select(.isCrossRepository | not) | "\(.headRefOid) refs/pull/\(.number)/head \(.mergeCommit.oid // .headRefOid)"'
+  fi
+}
+
+# Runs inside the tools container. Tells how the workflows that a merge started in main went.
+# Prints ok, running or failed, the name and the address, or nothing when there are none. A later
+# run in main counts instead, because it contains the same change. Argument: the commit in main.
+main_pipeline() {
+  local url path
+  url="$(git remote get-url origin)" || return 1
+  if [ -n "$TT_GITLAB" ] && [[ "$url" == "$TT_GITLAB"/* ]]; then
+    path="${url#"$TT_GITLAB"/}"; path="${path%.git}"
+    timeout 10 glab api --hostname "${TT_GITLAB#*://}" "projects/${path//\//%2F}/pipelines?ref=main&per_page=100" |
+      jq -r --arg sha "$1" 'map(select(.source == "push")) | if any(.sha == $sha) then .[0] else empty end
+        | [if IN(.status; "success", "skipped") then "ok" elif IN(.status; "failed", "canceled") then "failed" else "running" end, "CI/CD", .web_url] | @tsv'
+  else
+    timeout 10 gh run list --branch main --event push --limit 100 --json headSha,status,conclusion,workflowName,url |
+      jq -r --arg sha "$1" '. as $runs | [$runs[] | select(.headSha == $sha) | .workflowName] | unique
+        | map(. as $name | first($runs[] | select(.workflowName == $name)))
+        | map([if .status != "completed" then "running" elif IN(.conclusion; "success", "skipped", "neutral") then "ok" else "failed" end, .workflowName, .url])
+        | (map(select(.[0] == "failed")) + map(select(.[0] == "running")) + .)[0] // empty | @tsv'
   fi
 }
 
@@ -283,11 +304,11 @@ count_notes() {
 # and branches. Branches that were deleted on GitHub or GitLab do not count as pushed, but what
 # was merged from them does, also after a squash.
 count_unpushed() {
-  local branch oid ref merged=() fetched=yes count
+  local branch oid ref _ merged=() fetched=yes count
   timeout 60 git fetch -q --prune origin </dev/null 2>/dev/null || fetched=no
   while read -r branch; do
     if [ "$branch" = main ] || [ "$(git rev-list --count "refs/heads/$branch" --not --remotes)" = 0 ]; then continue; fi
-    while read -r oid ref; do
+    while read -r oid ref _; do
       [ -n "$oid" ] || continue
       git cat-file -e "$oid" 2>/dev/null || timeout 30 git fetch -q origin "$ref" </dev/null 2>/dev/null || continue
       merged+=("$oid")
@@ -300,9 +321,9 @@ count_unpushed() {
 # Runs inside the tools container. Prints the branches that can be deleted without
 # losing work: the pull request into main is merged, it contains the local HEAD,
 # and nothing is uncommitted. Anything uncertain is left out. Branches with things that
-# count_notes finds are printed as "kept".
+# count_notes finds are printed as "kept". The result of main_pipeline comes last.
 find_merged() {
-  local only="${1:-}" root tree branch head changes requests oid ref ignored kind
+  local only="${1:-}" root tree branch head changes requests oid ref landed ignored kind pipeline
   for root in /workspaces/*/; do
     root="${root%/}"; cd "$root" || continue
     while read -r tree; do
@@ -314,7 +335,7 @@ find_merged() {
       changes="$(git -C "$tree" status --porcelain)" && [ -z "$changes" ] || continue
       head="$(git -C "$tree" rev-parse HEAD)" || continue
       requests="$(set -o pipefail; merged_requests "$branch" </dev/null)" || continue
-      while read -r oid ref; do
+      while read -r oid ref landed; do
         [ -n "$oid" ] || continue
         if [ "$head" != "$oid" ]; then
           # Others may have pushed to the pull request after this PC did.
@@ -323,7 +344,8 @@ find_merged() {
         fi
         ignored="$(git -C "$tree" -c core.quotePath=false status --porcelain --ignored | sed -n 's/^!! //p' | paste -sd '|')"
         kind=merged; [ "$(count_notes "$tree")" = $'notes=0\nmatters=0' ] || kind=kept
-        printf '%s\t%s\t%s\t%s\n' "$kind" "${root##*/}" "$branch" "$ignored"
+        pipeline="$(main_pipeline "$landed" </dev/null)" || pipeline=
+        printf '%s\t%s\t%s\t%s\t%s\n' "$kind" "${root##*/}" "$branch" "$ignored" "$pipeline"
         break
       done <<<"$requests"
     done < <(git worktree list --porcelain | sed -n 's/^worktree //p')
@@ -707,12 +729,12 @@ case "$command" in
       mounts+=(-v "$path:/workspaces/${path##*/}")
     done
     [ "${#mounts[@]}" -gt 0 ] || exit 0
-    tools "${mounts[@]}" "$image" timeout 30 bash -c "$(declare -f merged_requests count_notes find_merged); find_merged" 2>/dev/null || true
+    tools "${mounts[@]}" "$image" timeout 30 bash -c "$(declare -f merged_requests main_pipeline count_notes find_merged); find_merged" 2>/dev/null || true
     ;;
   delete-merged)
     # Checks again because the branch may have changed after it was listed.
     check_names branch; check_project; prepare_image
-    found="$(in_project bash -c "$(declare -f merged_requests count_notes find_merged)"'; find_merged "$1"' _ "$branch")"
+    found="$(in_project bash -c "$(declare -f merged_requests main_pipeline count_notes find_merged)"'; find_merged "$1"' _ "$branch")"
     [[ "$found" == merged* ]] || fail "状態が変わったか、確認できないため、削除しませんでした: $branch"
     in_project bash -euc 'tt delete "$1" --force --yes; test ! -e "work/$1"' _ "$branch"
     # So that the list can tell that main has something new.

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Tells whether the pull request (GitLab: merge request) of the current branch into main is
 # already merged, so that nobody goes on working where the changes would not reach main.
-# Prints state=active, merged, or leftover (merged, but something was added afterwards).
+# Prints state=active, merged, or leftover (merged, but something was added afterwards), and
+# how the workflows that the merge started in main went: pipeline=ok, running, failed or nothing.
 # With --hook it answers Claude Code and GitHub Copilot, which both read .claude/settings.json,
 # before a request is handled, and stops the request.
 # Whenever something is uncertain, such as no network, the answer is "active".
@@ -32,9 +33,29 @@ requests() {
   esac
 }
 
+# Prints ok, running or failed, the name and the address. A later run in main counts instead,
+# because it contains the same change. Argument: the commit in main.
+find_pipeline() {
+  local url host path
+  url="$(git remote get-url origin)" || return 1
+  case "$url" in
+    https://github.com/*)
+      timeout 10 gh run list --branch main --event push --limit 100 --json headSha,status,conclusion,workflowName,url |
+        jq -r --arg sha "$1" '. as $runs | [$runs[] | select(.headSha == $sha) | .workflowName] | unique
+          | map(. as $name | first($runs[] | select(.workflowName == $name)))
+          | map([if .status != "completed" then "running" elif IN(.conclusion; "success", "skipped", "neutral") then "ok" else "failed" end, .workflowName, .url])
+          | (map(select(.[0] == "failed")) + map(select(.[0] == "running")) + .)[0] // empty | @tsv';;
+    http://*|https://*)
+      path="${url#*://}"; host="${path%%/*}"; path="${path#*/}"; path="${path%.git}"
+      timeout 10 glab api --hostname "${host##*@}" "projects/${path//\//%2F}/pipelines?ref=main&per_page=100" |
+        jq -r --arg sha "$1" 'map(select(.source == "push")) | if any(.sha == $sha) then .[0] else empty end
+          | [if IN(.status; "success", "skipped") then "ok" elif IN(.status; "failed", "canceled") then "failed" else "running" end, "CI/CD", .web_url] | @tsv';;
+  esac
+}
+
 find_state() {
   local found created last landed time ref status
-  state=active; base=
+  state=active; base=; landing=
   branch="$(git symbolic-ref --short -q HEAD)" || return
   case "$branch" in main|master) return;; esac
   found="$(requests "$branch" 2>/dev/null </dev/null)" || return
@@ -50,12 +71,17 @@ find_state() {
       if [ -n "$(git status --porcelain)" ]; then state=leftover; else state=merged; fi
     elif git merge-base --is-ancestor "$last" HEAD && ! git merge-base --is-ancestor "$landed" HEAD 2>/dev/null; then state=leftover
     else continue; fi
-    base="$last"; return
+    base="$last"; landing="$landed"; if [ "$landing" = - ]; then landing="$last"; fi; return
   done <<<"$found"
 }
 
 find_state
-if [ "${1:-}" != --hook ]; then printf 'state=%s\nbranch=%s\nbase=%s\n' "$state" "$branch" "$base"; exit 0; fi
+if [ "${1:-}" != --hook ]; then
+  pipeline=; name=; address=
+  if [ "$state" != active ]; then IFS=$'\t' read -r pipeline name address < <(find_pipeline "$landing" 2>/dev/null </dev/null); fi
+  printf 'state=%s\nbranch=%s\nbase=%s\npipeline=%s\npipelineName=%s\npipelineUrl=%s\n' "$state" "$branch" "$base" "$pipeline" "$name" "$address"
+  exit 0
+fi
 [ "$state" != active ] || exit 0
 reason="【このブランチでの作業は終わりです】$branch は、すでに main にマージ済みです。依頼は実行していません。
 ここで作業を続けても、変更は main に入りません。
