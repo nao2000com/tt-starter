@@ -834,7 +834,8 @@ function Set-WslNetwork {
     [void](Invoke-Backend @('wait-docker') -Quiet)
 }
 
-# Returns the setup items in order. State is ok, ng or wait (a previous item comes first).
+# Returns the setup items in order. State is ok, ng, wait (a previous item comes first),
+# opt (not needed) or either (one of the items with this state is enough).
 function Get-SetupItems {
     function New-SetupItem($name, $state, $detail, $label, $fix) {
         [pscustomobject]@{ Name = $name; State = $state; Detail = $detail; Label = $label; Fix = $fix }
@@ -904,15 +905,16 @@ function Get-SetupItems {
         $script:gitlab = Get-Value $check 'gitlab'
         if ($hub) { New-SetupItem 'GitHub へのログイン' 'ok' $hub }
         elseif ($lab) { New-SetupItem 'GitHub へのログイン' 'opt' '使う場合だけ' 'ログイン' { Start-GitHubLogin } }
-        else { New-SetupItem 'GitHub へのログイン' 'ng' 'GitLab だけを使う場合は不要' 'ログイン' { Start-GitHubLogin } }
+        else { New-SetupItem 'GitHub へのログイン' 'either' 'GitHub か GitLab の一方でよい' 'ログイン' { Start-GitHubLogin } }
         if ($lab) {
             $note = if (Get-Value $check 'gitlabmode') { '（証明書を無視）' }
             New-SetupItem 'GitLab へのログイン' 'ok' "$lab$note" '設定を変える' { Start-GitLabLogin }
         } elseif ($script:gitlab) {
             $reason = Get-Value $check 'gitlaberror'
             $detail = if ($reason -match '接続') { '接続できません' } elseif ($reason -match '証明書') { '証明書を確認できません' } else { 'ログインを確認できません' }
-            New-SetupItem 'GitLab へのログイン' 'ng' $detail '設定を変える' { Start-GitLabLogin }
-        } else { New-SetupItem 'GitLab へのログイン' 'opt' '使う場合だけ' '設定' { Start-GitLabLogin } }
+            New-SetupItem 'GitLab へのログイン' $(if ($hub) { 'ng' } else { 'either' }) $detail '設定を変える' { Start-GitLabLogin }
+        } elseif ($hub) { New-SetupItem 'GitLab へのログイン' 'opt' '使う場合だけ' '設定' { Start-GitLabLogin } }
+        else { New-SetupItem 'GitLab へのログイン' 'either' 'GitHub か GitLab の一方でよい' '設定' { Start-GitLabLogin } }
     }
 
     $template = if ($docker -eq 'ok') { Get-Value $check 'template' }
@@ -939,8 +941,8 @@ function Show-Setup {
         $again.Enabled = $false; $close.Enabled = $false; $dialog.Refresh()
         $list = @(Get-SetupItems); $y = 0
         foreach ($item in $list) {
-            $mark = New-Control Label $panel 16 ($y + 6) 70 24 @{ ok = '✓ OK'; ng = '× 必要'; wait = '－ 未確認'; opt = '－ 任意' }[$item.State]
-            $mark.ForeColor = @{ ok = 'DarkGreen'; ng = 'Firebrick'; wait = 'DimGray'; opt = 'DimGray' }[$item.State]
+            $mark = New-Control Label $panel 16 ($y + 6) 76 24 @{ ok = '✓ OK'; ng = '× 必要'; either = '× どちらか'; wait = '－ 未確認'; opt = '－ 任意' }[$item.State]
+            $mark.ForeColor = @{ ok = 'DarkGreen'; ng = 'Firebrick'; either = 'Firebrick'; wait = 'DimGray'; opt = 'DimGray' }[$item.State]
             [void](New-Control Label $panel 92 ($y + 6) 160 24 $item.Name)
             [void](New-Control Label $panel 256 ($y + 6) 250 24 $item.Detail)
             if ($item.Fix) {
@@ -950,7 +952,7 @@ function Show-Setup {
             }
             $y += 42
         }
-        $left = @($list | Where-Object State -notin 'ok', 'opt').Count
+        $left = @($list | Where-Object State -notin 'ok', 'opt', 'either').Count + [int]($list.State -contains 'either')
         $summary.Text = if ($left) { "あと $left 項目です。上から順に進めてください。" } else { '準備は完了しています。' }
         $again.Enabled = $true; $close.Enabled = $true
     }
