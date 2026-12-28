@@ -298,6 +298,24 @@ count_notes() {
   printf 'notes=%s\nmatters=%s\n' "$notes" "$matters"
 }
 
+# Runs inside the tools container. Counts the commits that exist only on this PC. Arguments: commits
+# and branches. Branches that were deleted on GitHub or GitLab do not count as pushed, but what
+# was merged from them does, also after a squash.
+count_unpushed() {
+  local branch oid ref merged=() fetched=yes count
+  timeout 60 git fetch -q --prune origin </dev/null 2>/dev/null || fetched=no
+  while read -r branch; do
+    if [ "$branch" = main ] || [ "$(git rev-list --count "refs/heads/$branch" --not --remotes)" = 0 ]; then continue; fi
+    while read -r oid ref; do
+      [ -n "$oid" ] || continue
+      git cat-file -e "$oid" 2>/dev/null || timeout 30 git fetch -q origin "$ref" </dev/null 2>/dev/null || continue
+      merged+=("$oid")
+    done < <(merged_requests "$branch" </dev/null 2>/dev/null)
+  done < <(git for-each-ref --format="%(refname:lstrip=2)" refs/heads)
+  count="$(git rev-list --count "$@" --not --remotes "${merged[@]}")" || return 1
+  printf 'unpushed=%s\nfetched=%s\n' "$count" "$fetched"
+}
+
 # Runs inside the tools container. Prints the branches that can be deleted without
 # losing work: the pull request into main is merged, it contains the local HEAD,
 # and nothing is uncommitted. Anything uncertain is left out. Branches with things that
@@ -753,23 +771,42 @@ case "$command" in
   check-branch)
     check_names branch; check_project; prepare_image
     # Assign first so that a failing git command stops here instead of reporting 0.
-    in_project bash -euo pipefail -c "$(declare -f count_notes)"'
+    # The folder can hold another branch, when the AI made or chose one there.
+    in_project bash -euo pipefail -c "$(declare -f count_notes merged_requests count_unpushed)"'
       # A broken worktree would silently resolve to the parent repository.
       [ "$(git -C "work/$1" rev-parse --show-toplevel)" = "$PWD/work/$1" ] || { echo "作業フォルダが壊れています: work/$1"; exit 1; }
       dirty=$(git -C "work/$1" status --porcelain | wc -l)
       head=$(git -C "work/$1" rev-parse HEAD)
-      unpushed=$(git rev-list --count "$1" "$head" --not --remotes)
-      printf "dirty=%s\nunpushed=%s\nstash=0\n" "$dirty" "$unpushed"
+      commits=("$head"); if git show-ref -q --verify "refs/heads/$1"; then commits+=("refs/heads/$1"); fi
+      unpushed=$(count_unpushed "${commits[@]}")
+      printf "dirty=%s\n%s\nstash=0\nhead=%s\n" "$dirty" "$unpushed" "$head"
+      current=$(git -C "work/$1" symbolic-ref --short -q HEAD || true)
+      if [ "$current" != "$1" ]; then echo "current=${current:-（なし）}"; fi
       count_notes "$PWD/work/$1"' _ "$branch"
     ;;
   delete-branch)
+    # The fourth argument is the commit that check-branch reported, so that nothing newer is lost.
     check_names branch; check_project; prepare_image
-    in_project bash -euc 'tt delete "$1" --force --yes; test ! -e "work/$1"' _ "$branch"
+    [[ "${4:-}" =~ ^[0-9a-f]{40,64}$ ]] || fail "削除するコミットが指定されていません。"
+    in_project bash -euc '
+      tree="$PWD/work/$1"
+      [ "$(git -C "$tree" rev-parse --show-toplevel)" = "$tree" ]
+      [ "$(git -C "$tree" rev-parse HEAD)" = "$2" ] || { echo "確認のあとに内容が変わったため、削除しませんでした: $1"; exit 1; }
+      current=$(git -C "$tree" symbolic-ref --short -q HEAD || true)
+      if [ "$current" = "$1" ]; then tt delete "$1" --force --yes
+      else
+        # tt knows only a folder that holds the branch of the same name.
+        git worktree remove --force "$tree"
+        for name in "$current" "$1"; do
+          if [ -n "$name" ] && [ "$name" != main ] && git show-ref -q --verify "refs/heads/$name"; then git branch -D "$name"; fi
+        done
+      fi
+      test ! -e "$tree"' _ "$branch" "$4"
     echo "ブランチを削除しました: $branch"
     ;;
   check-project)
     check_names; check_project; prepare_image
-    in_project bash -euo pipefail -c "$(declare -f count_notes)"'
+    in_project bash -euo pipefail -c "$(declare -f count_notes merged_requests count_unpushed)"'
       dirty=0; notes=0; matters=0; heads=()
       trees=$(git worktree list --porcelain | sed -n "s/^worktree //p")
       while read -r tree; do
@@ -781,9 +818,9 @@ case "$command" in
         matters=$((matters + ${counts##*=}))
         heads+=("$(git -C "$tree" rev-parse HEAD)")
       done <<<"$trees"
-      unpushed=$(git rev-list --count --branches "${heads[@]}" --not --remotes)
+      unpushed=$(count_unpushed --branches "${heads[@]}")
       stash=$(git stash list | wc -l)
-      printf "dirty=%s\nunpushed=%s\nstash=%s\nnotes=%s\nmatters=%s\n" "$dirty" "$unpushed" "$stash" "$notes" "$matters"'
+      printf "dirty=%s\n%s\nstash=%s\nnotes=%s\nmatters=%s\n" "$dirty" "$unpushed" "$stash" "$notes" "$matters"'
     ;;
   rules-repositories)
     prepare_image; service="${project:-github}"; require_login "$service"
@@ -958,7 +995,7 @@ RUN if [ -d /tmp/tokotachi-menu ]; then \
     fi
 '@
     'version.txt' = @'
-0.15.0
+0.15.1
 '@
     'check.js' = @'
 // Checks the form of shared rules and looks for things that do not belong in them.
@@ -2079,10 +2116,12 @@ function New-Project($service) {
 function Confirm-Delete($name, $check, $summary, [switch]$AlwaysType) {
     $dirty = [int](Get-Value $check 'dirty'); $unpushed = [int](Get-Value $check 'unpushed'); $stash = [int](Get-Value $check 'stash')
     $notes = [int](Get-Value $check 'notes'); $matters = [int](Get-Value $check 'matters')
-    $risky = ($dirty + $unpushed + $stash + $notes + $matters) -gt 0
+    $offline = (Get-Value $check 'fetched') -eq 'no'
+    $risky = $offline -or ($dirty + $unpushed + $stash + $notes + $matters) -gt 0
     $text = "$summary`n先に、この作業を開いている VS Code を閉じてください。`n"
     if ($risky) {
         $text += "`n【注意】この PC にしかない次の作業は、元に戻せません。`n・コミットしていないファイル: $dirty 件`n・push していないコミット: $unpushed 件"
+        if ($offline) { $text += "`n　（GitHub や GitLab の最新の状態を調べられませんでした。push 済みでも、向こうで消えている場合があります）" }
         if ($stash) { $text += "`n・stash: $stash 件" }
         if ($notes) { $text += "`n・AI が書いた、未整理の知識メモ: $notes 件" }
         if ($matters) { $text += "`n・AI が書いた、未整理の「後で決めること」: $matters 件" }
@@ -2099,8 +2138,11 @@ function Confirm-Delete($name, $check, $summary, [switch]$AlwaysType) {
 function Remove-Branch {
     $p = $projectList.SelectedItem; $b = $branchList.SelectedItem
     $check = Invoke-Action @('check-branch', $p, $b)
-    if ($check -and (Confirm-Delete $b $check "$p のブランチ $b と作業フォルダを、PC から削除します。`n$(Get-Service $p) に push 済みのブランチは残ります。")) {
-        [void](Invoke-Action @('delete-branch', $p, $b)); Update-List $p
+    $current = Get-Value $check 'current'
+    $what = "$p のブランチ $b と作業フォルダを、PC から削除します。"
+    if ($current) { $what = "$p の作業フォルダ $b を、PC から削除します。`n今、この中で開かれているのは、別のブランチ「$current」です。このブランチも消えます。" }
+    if ($check -and (Confirm-Delete $b $check "$what`n$(Get-Service $p) に push 済みのブランチは残ります。")) {
+        [void](Invoke-Action @('delete-branch', $p, $b, (Get-Value $check 'head'))); Update-List $p
     }
 }
 function Remove-Project {

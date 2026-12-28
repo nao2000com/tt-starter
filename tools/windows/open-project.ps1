@@ -629,10 +629,12 @@ function New-Project($service) {
 function Confirm-Delete($name, $check, $summary, [switch]$AlwaysType) {
     $dirty = [int](Get-Value $check 'dirty'); $unpushed = [int](Get-Value $check 'unpushed'); $stash = [int](Get-Value $check 'stash')
     $notes = [int](Get-Value $check 'notes'); $matters = [int](Get-Value $check 'matters')
-    $risky = ($dirty + $unpushed + $stash + $notes + $matters) -gt 0
+    $offline = (Get-Value $check 'fetched') -eq 'no'
+    $risky = $offline -or ($dirty + $unpushed + $stash + $notes + $matters) -gt 0
     $text = "$summary`n先に、この作業を開いている VS Code を閉じてください。`n"
     if ($risky) {
         $text += "`n【注意】この PC にしかない次の作業は、元に戻せません。`n・コミットしていないファイル: $dirty 件`n・push していないコミット: $unpushed 件"
+        if ($offline) { $text += "`n　（GitHub や GitLab の最新の状態を調べられませんでした。push 済みでも、向こうで消えている場合があります）" }
         if ($stash) { $text += "`n・stash: $stash 件" }
         if ($notes) { $text += "`n・AI が書いた、未整理の知識メモ: $notes 件" }
         if ($matters) { $text += "`n・AI が書いた、未整理の「後で決めること」: $matters 件" }
@@ -649,8 +651,11 @@ function Confirm-Delete($name, $check, $summary, [switch]$AlwaysType) {
 function Remove-Branch {
     $p = $projectList.SelectedItem; $b = $branchList.SelectedItem
     $check = Invoke-Action @('check-branch', $p, $b)
-    if ($check -and (Confirm-Delete $b $check "$p のブランチ $b と作業フォルダを、PC から削除します。`n$(Get-Service $p) に push 済みのブランチは残ります。")) {
-        [void](Invoke-Action @('delete-branch', $p, $b)); Update-List $p
+    $current = Get-Value $check 'current'
+    $what = "$p のブランチ $b と作業フォルダを、PC から削除します。"
+    if ($current) { $what = "$p の作業フォルダ $b を、PC から削除します。`n今、この中で開かれているのは、別のブランチ「$current」です。このブランチも消えます。" }
+    if ($check -and (Confirm-Delete $b $check "$what`n$(Get-Service $p) に push 済みのブランチは残ります。")) {
+        [void](Invoke-Action @('delete-branch', $p, $b, (Get-Value $check 'head'))); Update-List $p
     }
 }
 function Remove-Project {
