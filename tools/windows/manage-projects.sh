@@ -579,9 +579,11 @@ case "$command" in
   repositories)
     prepare_image; service="${project:-github}"; require_login "$service"
     found="$("${service}_repositories")" || fail "リポジトリを調べられませんでした。"
+    others=0
     while IFS=$'\t' read -r name kind _; do
-      if [ "$kind" = project ]; then echo "repository=$name"; fi
+      if [ "$kind" = project ]; then echo "repository=$name"; elif [ -n "$name" ]; then others=$((others + 1)); fi
     done <<<"$found"
+    echo "others=$others"
     ;;
   find)
     # Tells whether the name is already used on this PC or in a repository that the user can access.

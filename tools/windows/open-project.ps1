@@ -466,6 +466,11 @@ function Add-RemoteProject($service) {
         $text = "$service に、追加できるプロジェクトが見つかりませんでした。"
         if ($all) { $text = "$service にあるプロジェクト（$($all.Count) 件）は、すべてこの PC に追加済みです。" }
         $how = if ($service -eq 'GitLab') { 'GitLab でメンバーに追加してもらってから' } else { 'GitHub で招待してもらい、届いた招待を承認してから' }
+        $others = [int](Get-Value $result 'others')
+        if ($others) {
+            $text += "`n`nほかに $others 件ありますが、tt-starter の開発環境（.devcontainer）が入っていないか、アーカイブ済みなので、ここには出ません。" +
+                "`n`n初めて使うときは、「追加...」の「$service に新しく作る」で新しいプロジェクトを作ってください。"
+        }
         Show-Message "$text`n`nほかの人のプロジェクトに参加するには、$how、もう一度開いてください。"
         return
     }

@@ -598,9 +598,11 @@ case "$command" in
   repositories)
     prepare_image; service="${project:-github}"; require_login "$service"
     found="$("${service}_repositories")" || fail "リポジトリを調べられませんでした。"
+    others=0
     while IFS=$'\t' read -r name kind _; do
-      if [ "$kind" = project ]; then echo "repository=$name"; fi
+      if [ "$kind" = project ]; then echo "repository=$name"; elif [ -n "$name" ]; then others=$((others + 1)); fi
     done <<<"$found"
+    echo "others=$others"
     ;;
   find)
     # Tells whether the name is already used on this PC or in a repository that the user can access.
@@ -952,7 +954,7 @@ RUN if [ -d /tmp/tokotachi-menu ]; then \
     fi
 '@
     'version.txt' = @'
-0.14.2
+0.14.3
 '@
     'check.js' = @'
 // Checks the form of shared rules and looks for things that do not belong in them.
@@ -1910,6 +1912,11 @@ function Add-RemoteProject($service) {
         $text = "$service に、追加できるプロジェクトが見つかりませんでした。"
         if ($all) { $text = "$service にあるプロジェクト（$($all.Count) 件）は、すべてこの PC に追加済みです。" }
         $how = if ($service -eq 'GitLab') { 'GitLab でメンバーに追加してもらってから' } else { 'GitHub で招待してもらい、届いた招待を承認してから' }
+        $others = [int](Get-Value $result 'others')
+        if ($others) {
+            $text += "`n`nほかに $others 件ありますが、tt-starter の開発環境（.devcontainer）が入っていないか、アーカイブ済みなので、ここには出ません。" +
+                "`n`n初めて使うときは、「追加...」の「$service に新しく作る」で新しいプロジェクトを作ってください。"
+        }
         Show-Message "$text`n`nほかの人のプロジェクトに参加するには、$how、もう一度開いてください。"
         return
     }
