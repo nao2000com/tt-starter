@@ -183,7 +183,12 @@ async function activate(context) {
   context.subscriptions.push(vscode.window.registerWebviewViewProvider('tokotachiMenu', new Menu(context, watch)),
     { dispose: () => clearInterval(timer) },
     vscode.window.onDidChangeWindowState(({ focused }) => { if (focused) watch.check(); }),
-    vscode.workspace.onDidSaveTextDocument(() => watch.warn()));
+    // Looks again first, because the saved change is now left over in the merged branch.
+    vscode.workspace.onDidSaveTextDocument(async () => {
+      if (watch.state === 'active') return;
+      await watch.check();
+      watch.warn();
+    }));
   watch.check();
   // Shown once for each branch. After that VS Code remembers whether it was open.
   if (!context.workspaceState.get('shown')) {
