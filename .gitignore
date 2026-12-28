@@ -16,5 +16,9 @@ shared/kdb/*/data/
 # Build output
 bin/
 
+# Python
+.venv/
+__pycache__/
+
 # Certificates of this PC, written by the launcher
 windows-ca.crt

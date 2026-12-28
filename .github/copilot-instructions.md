@@ -7,6 +7,7 @@
 - 作業に合わせて、次も読んでから始める。
   - 計画を立てる: `.claude/rules/planning-rules.md`
   - コードを書く: `.claude/rules/coding-rules.md`、`.claude/rules/logging-rules.md`
+  - Python を使う: `.claude/rules/python-rules.md`
   - テストを書く・動かす: `.claude/rules/testing-rules.md`
   - 認証、秘密の値、Web の画面や API を扱う: `.claude/rules/web-security-rules.md`
   - コミットした後、push する前: `.claude/rules/far-knowledge-memory.md`

@@ -1009,6 +1009,14 @@ USER vscode
 RUN curl -fsSL https://claude.ai/install.sh | bash -s -- "${CLAUDE_CODE_VERSION}"
 USER root
 
+# Python of Ubuntu, which gets its security updates. Packages go into a virtual environment
+# (python -m venv .venv) because Ubuntu does not allow pip to change the system.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends python3 python3-venv python3-pip python-is-python3 \
+ && rm -rf /var/lib/apt/lists/*
+# Packages such as requests do not use the system certificates by themselves
+ENV REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt
+
 # Menu for VS Code, installed through devcontainer.json. The launcher builds this file
 # without the folder, for its own tools, and then the menu is left out.
 COPY tokotachi-men[u] /tmp/tokotachi-menu/extension/
@@ -1017,7 +1025,7 @@ RUN if [ -d /tmp/tokotachi-menu ]; then \
     fi
 '@
     'version.txt' = @'
-0.16.0
+0.17.0
 '@
     'check.js' = @'
 // Checks the form of shared rules and looks for things that do not belong in them.

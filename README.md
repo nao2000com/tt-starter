@@ -2,7 +2,7 @@
 
 [Tokotachi（tt）](https://github.com/axsh/tokotachi) と Claude Code / GitHub Copilot を、Windows の画面操作だけで、全員が同じ環境で使えるようにするものです。
 
-- 開発環境（git、Go、Node.js、GitHub CLI、GitLab CLI、Claude Code、GitHub Copilot CLI、tt、Docker）は、コンテナにまとめてあります。
+- 開発環境（git、Go、Node.js、Python、GitHub CLI、GitLab CLI、Claude Code、GitHub Copilot CLI、tt、Docker）は、コンテナにまとめてあります。
 - Tokotachi のファイルは入っていません。プロジェクトを作るときに、`tt` が公開元から最新のものを取得します。
 - プロジェクトの保存先は、GitHub と、社内などに立てた GitLab から選べます。
 - 作った背景と、できることの紹介: [スライド（15 枚）](https://github.com/nao2000com/tt-starter/blob/main/docs/introduction.md)

@@ -17,6 +17,7 @@ if token="$(gh auth token 2>/dev/null)"; then export GITHUB_TOKEN="$token"; fi
 echo "Tokotachi の初期ファイルを取得しています..."
 log="$(mktemp)"; trap 'rm -f "$log"' EXIT
 { tt scaffold --default --yes && tt scaffold project axsh-go-standard --default --yes &&
+  cp .devcontainer/python-rules.md prompts/manifest/code_content/policies/ &&
   tt prompt update --target claude; } </dev/null >"$log" 2>&1 ||
   {
     tr '\r' '\n' <"$log" | grep -iE 'error|fail' | head -n 5
