@@ -340,15 +340,15 @@ function Remove-MergedBranches([switch]$Quiet) {
     # Asks again when a workflow that was running has ended.
     $found = @($found | Where-Object { $_.Key -notin $script:asked })
     $script:asked += @($found | ForEach-Object Key)
-    foreach ($m in $found | Where-Object Kept) {
-        $log.AppendText("未整理の知識メモなどがあるため、片付けずに残します: $($m.Project) / $($m.Branch)`r`n")
-    }
     if ($found) { Update-Branches $branchList.SelectedItem }
-    $found = @($found | Where-Object { -not $_.Kept })
     if (-not $found) { if (-not $Quiet) { $log.AppendText("片付けるブランチは見つかりませんでした。`r`n") }; return }
     $text = "マージ済みのブランチが $($found.Count) つあります。PC から片付けますか？`n"
     foreach ($m in $found | Select-Object -First 10) {
         $text += "`n・$($m.Project) / $($m.Branch)"
+        if ($m.Kept) {
+            $text += "`n　　整理前の知識メモなどは消さずに、次に作るブランチへ引き継ぎます"
+            $m.Ignored = @($m.Ignored | Where-Object { $_ -notmatch '^(prompts/memory/var|shared/kdb/backlog/data)/' })
+        }
         if ($m.Ignored) {
             $text += "`n　　一緒に消える、git の対象外のもの: " + (($m.Ignored | Select-Object -First 5) -join '、')
             if ($m.Ignored.Count -gt 5) { $text += " ほか $($m.Ignored.Count - 5) 件" }

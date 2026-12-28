@@ -300,6 +300,59 @@ count_notes() {
   printf 'notes=%s\nmatters=%s\n' "$notes" "$matters"
 }
 
+# Runs inside the tools container. Keeps what count_notes finds in a work folder inside .git of
+# the project, until restore_notes puts it into the next branch. Only the AI can sort it, and in
+# a merged branch it does not work any more. Fails unless everything was kept.
+keep_notes() {
+  local tree="$1" kept=yes store branch data file part copy corpus=shared/kdb/backlog/corpus
+  store="$(git -C "$tree" rev-parse --path-format=absolute --git-common-dir)/tt-starter-notes" || return 1
+  if [ "$(count_notes "$tree" | sed -n 's/^matters=//p')" != 0 ]; then
+    # tt writes the matters into files for git. They are kept as a patch, and the files are put
+    # back in any case, so that the folder looks as before when it is not deleted after all. tt
+    # works on a copy of its store, because it would remember the matters as written.
+    branch="$(git -C "$tree" symbolic-ref --short HEAD)" || return 1
+    data="$(tr -c 'A-Za-z0-9._-' - <<<"$branch" | cut -c1-64)"
+    data="$tree/shared/kdb/backlog/data/${data%-}-$(printf '%s' "$branch" | sha256sum | cut -c1-8)"
+    [ -f "$data/backlog.sqlite" ] && copy="$(mktemp -d)" && cp -r "$data/." "$copy" || return 1
+    mkdir -p "$store" && file="$(mktemp "$store/backlog-XXXXXX")" || return 1
+    (cd "$tree" && BL_DB_PATH="$copy/backlog.sqlite" tt kdb backlog pack >/dev/null 2>&1 </dev/null) &&
+      git -C "$tree" add -A "$corpus" &&
+      git -C "$tree" diff --cached --binary -- "$corpus" >"$file" && [ -s "$file" ] || kept=no
+    git -C "$tree" restore --source=HEAD --staged --worktree -- "$corpus" && git -C "$tree" clean -fdq -- "$corpus" || kept=no
+    rm -rf "$copy"; [ "$kept" = yes ] || { rm -f "$file"; return 1; }
+  fi
+  part="$tree/prompts/memory/var/intake/pending"
+  [ -d "$part" ] || return 0
+  while read -r file; do
+    mkdir -p "$store/pending/$(dirname "$file")" && cp "$part/$file" "$store/pending/$file" &&
+      cmp -s "$part/$file" "$store/pending/$file" || return 1
+  done < <(cd "$part" && find . -name '*.json')
+}
+
+# Runs inside the tools container. Puts what keep_notes kept into a new work folder and prints
+# how much it was. What cannot be put there stays for the next branch.
+restore_notes() {
+  local tree="$1" store file notes=0 matters=0 left=0
+  store="$(git -C "$tree" rev-parse --path-format=absolute --git-common-dir)/tt-starter-notes" || return 1
+  [ -d "$store" ] || return 0
+  if [ -d "$store/pending" ] && [ -d "$tree/prompts/memory" ]; then
+    while read -r file; do
+      mkdir -p "$tree/prompts/memory/var/intake/pending/$(dirname "$file")" &&
+        cp "$store/pending/$file" "$tree/prompts/memory/var/intake/pending/$file" &&
+        cmp -s "$store/pending/$file" "$tree/prompts/memory/var/intake/pending/$file" || { left=1; continue; }
+      rm "$store/pending/$file"; notes=$((notes + 1))
+    done < <(cd "$store/pending" && find . -name '*.json')
+  fi
+  for file in "$store"/backlog-*; do
+    [ -f "$file" ] || continue
+    if git -C "$tree" apply --whitespace=nowarn "$file" 2>/dev/null; then rm "$file"; matters=1; else left=1; fi
+  done
+  find "$store" -type d -empty -delete
+  if [ "$notes" != 0 ]; then echo "前のブランチの、整理前の知識メモを引き継ぎました: $notes 件"; fi
+  if [ "$matters" != 0 ]; then echo "前のブランチの「後で決めること」を引き継ぎました。"; fi
+  if [ "$left" != 0 ]; then echo "引き継げなかったメモがあります。消さずに残しています: .git/tt-starter-notes"; fi
+}
+
 # Runs inside the tools container. Counts the commits that exist only on this PC. Arguments: commits
 # and branches. Branches that were deleted on GitHub or GitLab do not count as pushed, but what
 # was merged from them does, also after a squash.
@@ -717,6 +770,8 @@ case "$command" in
     in_project bash -euc '
       tt create "$1"
       test -e "work/$1/.git"' _ "$branch"
+    in_project bash -c "$(declare -f restore_notes)"'; restore_notes "$PWD/work/$1"' _ "$branch" ||
+      echo "前のブランチのメモを引き継げませんでした。消さずに残しています。"
     echo "ブランチを追加しました: $branch"
     ;;
   merged)
@@ -735,7 +790,13 @@ case "$command" in
     # Checks again because the branch may have changed after it was listed.
     check_names branch; check_project; prepare_image
     found="$(in_project bash -c "$(declare -f merged_requests main_pipeline count_notes find_merged)"'; find_merged "$1"' _ "$branch")"
-    [[ "$found" == merged* ]] || fail "状態が変わったか、確認できないため、削除しませんでした: $branch"
+    case "$found" in
+      merged*) ;;
+      kept*) in_project bash -c "$(declare -f count_notes keep_notes)"'; keep_notes "$PWD/work/$1"' _ "$branch" ||
+        fail "整理前の知識メモなどを取り出せなかったため、削除しませんでした: $branch"
+        echo "整理前の知識メモなどは、次に作るブランチへ引き継ぎます。";;
+      *) fail "状態が変わったか、確認できないため、削除しませんでした: $branch";;
+    esac
     in_project bash -euc 'tt delete "$1" --force --yes; test ! -e "work/$1"' _ "$branch"
     # So that the list can tell that main has something new.
     in_project timeout 30 git fetch -q origin main 2>/dev/null || true
@@ -821,6 +882,11 @@ case "$command" in
         matters=$((matters + ${counts##*=}))
         heads+=("$(git -C "$tree" rev-parse HEAD)")
       done <<<"$trees"
+      # What keep_notes kept for the next branch.
+      if [ -d .git/tt-starter-notes ]; then
+        notes=$((notes + $(find .git/tt-starter-notes -name "*.json" | wc -l)))
+        matters=$((matters + $(find .git/tt-starter-notes -name "backlog-*" | wc -l)))
+      fi
       unpushed=$(count_unpushed --branches "${heads[@]}")
       stash=$(git stash list | wc -l)
       printf "dirty=%s\n%s\nstash=%s\nnotes=%s\nmatters=%s\n" "$dirty" "$unpushed" "$stash" "$notes" "$matters"'
