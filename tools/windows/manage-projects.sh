@@ -55,7 +55,7 @@ prepare_image() {
     if ! docker build -t "$image" "$context" >"$log" 2>&1; then
       tail -n 5 "$log"
       if grep -qiE 'x509|certificate' "$log"; then
-        echo "証明書のエラーです。Ubuntu にも会社の証明書を入れて、Docker を再起動する必要があります。"
+        echo "証明書のエラーです。「セットアップ確認」で「会社の証明書」を確かめてください。すでに OK なら、PC を再起動してください。"
       fi
       rm -rf "$context" "$log"; fail "道具のイメージを作れませんでした。"
     fi
@@ -103,6 +103,29 @@ write_approval() {
     | if $mode == "on" then del(."claudeCode.initialPermissionMode") else ."claudeCode.initialPermissionMode" = "manual" end
   ' "$file")" && [ -n "$new" ] || return 1
   [ "$new" = "$(cat "$file")" ] || printf '%s\n' "$new" >"$file"
+}
+
+# Prints the certificates of a file, one per line, to compare them.
+certificate_lines() { awk '/BEGIN CERT/{s="";next} /END CERT/{print s;next} {gsub(/\r/,"");s=s $0}' "$1"; }
+
+# Tries the sites that the setup needs, from Ubuntu itself.
+# network=ok, or the sites that do not answer. certs=ok, missing (Windows has some that
+# Ubuntu does not have) or unavailable (a certificate is needed that Windows does not have either).
+probe_network() {
+  command -v curl >/dev/null || return 0
+  local sites=(download.docker.com/ registry-1.docker.io/v2/ mcr.microsoft.com/v2/ ghcr.io/v2/ github.com/)
+  local results blocked=() certs=ok site code bundle=/etc/ssl/certs/ca-certificates.crt
+  results="$(for site in "${sites[@]}"; do
+    { code=0; curl -s -o /dev/null --max-time 10 "https://$site" || code=$?; echo "$code ${site%%/*}"; } &
+  done; wait)"
+  while read -r code site; do
+    case "$code" in 0) ;; 60|77) certs=missing;; *) blocked+=("$site");; esac
+  done <<<"$results"
+  if [ "${#blocked[@]}" = 0 ]; then echo "network=ok"; else echo "network=${blocked[*]}"; fi
+  if [ "${#blocked[@]}" = "${#sites[@]}" ]; then return 0; fi
+  if [ "$certs" = missing ] && { [ -z "$certificates" ] || { [ -f "$bundle" ] &&
+    ! grep -qvxFf <(certificate_lines "$bundle") <(certificate_lines "$certificates"); }; }; then certs=unavailable; fi
+  echo "certs=$certs"
 }
 
 # Returns 0 when GitLab answers, 11 when its certificate is not trusted, 1 otherwise.
@@ -458,9 +481,30 @@ case "$command" in
         while read -r tree; do printf 'branch\t%s\t%s\n' "$name" "${tree#"$path/work/"}"; done
     done
     ;;
+  install-certs)
+    # Runs as root. Lets Ubuntu, Docker and the Dev Containers extension trust what Windows trusts.
+    [ "$(id -u)" = 0 ] || fail "管理者として実行してください。"
+    [ -n "$certificates" ] || fail "Windows に、追加された会社の証明書が見つかりません。"
+    command -v update-ca-certificates >/dev/null || fail "Ubuntu に ca-certificates が入っていません。"
+    cd /usr/local/share/ca-certificates
+    rm -f tt-windows-*.crt
+    awk '/BEGIN CERT/{n++} {print > ("tt-windows-" n ".crt")}' "$certificates"
+    update-ca-certificates 2>&1 || fail "証明書を入れられませんでした。"
+    # Docker reads the certificates only when it starts.
+    if ! command -v docker >/dev/null; then :
+    elif [ -d /run/systemd/system ]; then systemctl try-restart docker || fail "Docker を再起動できませんでした。PC を再起動してください。"
+    elif service docker status >/dev/null 2>&1; then service docker restart || fail "Docker を再起動できませんでした。PC を再起動してください。"; fi
+    echo "Ubuntu に会社の証明書を入れました。"
+    ;;
+  wait-docker)
+    # After WSL has been restarted.
+    command -v docker >/dev/null || exit 0
+    for ((i = 0; i < 30; i++)); do if docker info >/dev/null 2>&1; then exit 0; fi; sleep 1; done
+    ;;
   check)
     # Reports the setup state without changing anything.
     echo "uid=$(id -u)"
+    probe_network
     if ! command -v docker >/dev/null; then echo "docker=missing"; exit 0; fi
     if ! error="$(docker info 2>&1 >/dev/null)"; then
       case "$error" in *"permission denied"*) echo "docker=denied";; *) echo "docker=stopped";; esac

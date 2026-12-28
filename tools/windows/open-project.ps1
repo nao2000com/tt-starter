@@ -213,13 +213,14 @@ function Invoke-Hidden($file, $arguments, [switch]$Quiet) {
         [pscustomobject]@{ Code = $process.ExitCode; Lines = $lines.ToArray() }
     } finally { Set-Busy $false }
 }
-function Invoke-Backend([string[]]$arguments, [switch]$Quiet) {
+function Invoke-Backend([string[]]$arguments, [switch]$Quiet, [switch]$Root) {
     $found = Get-Distro
     if (-not $found) {
         return [pscustomobject]@{ Code = 127; Lines = @('WSL の Ubuntu が見つかりません。「セットアップ確認」を開いてください。') }
     }
     $script:distroName = $found.DistributionName
-    Invoke-Hidden 'wsl.exe' "-d $script:distroName --cd `"$scriptDir`" -- bash -c `"exec bash ./manage-projects.sh $($arguments -join ' ') 2>&1`"" -Quiet:$Quiet
+    $user = if ($Root) { '-u root ' }
+    Invoke-Hidden 'wsl.exe' "-d $script:distroName $user--cd `"$scriptDir`" -- bash -c `"exec bash ./manage-projects.sh $($arguments -join ' ') 2>&1`"" -Quiet:$Quiet
 }
 # Runs a program in its own visible window and waits for it without freezing this window.
 function Invoke-Visible($file, $arguments) {
@@ -760,13 +761,77 @@ function Install-VSCode {
 }
 $extensions = 'ms-vscode-remote.remote-containers', 'ms-vscode-remote.remote-wsl'
 function Invoke-Code($arguments) {
+    # Unlike the window of VS Code, this command does not use the certificates of Windows.
+    $file = Join-Path $scriptDir 'windows-ca.crt'
+    if (-not $env:NODE_EXTRA_CA_CERTS -and (Test-Path $file)) { $env:NODE_EXTRA_CA_CERTS = $file }
     $cli = Join-Path (Split-Path (Get-CodePath)) 'bin\code.cmd'
     Invoke-Hidden 'cmd.exe' "/d /c `"`"$cli`" $arguments 2>&1`""
 }
 function Install-Extensions([string[]]$missing) {
     if (-not (Confirm-Action ("VS Code に次の拡張機能を入れます。よいですか？`n`n" + ($missing -join "`n")))) { return }
     $result = Invoke-Code (($missing | ForEach-Object { "--install-extension $_" }) -join ' ')
-    if ($result.Code -ne 0) { Show-Message ("拡張機能を入れられませんでした。`n`n" + (($result.Lines | Select-Object -Last 6) -join "`n")) 'Error' }
+    if ($result.Code -ne 0 -and "$($result.Lines)" -match 'certificate') {
+        Show-Message ("会社などのネットワークの証明書を確認できず、拡張機能を入れられませんでした。`n`n" +
+            "VS Code を開き、左の「拡張機能」で次の名前を検索して、手で入れてください。`n`n" + ($missing -join "`n")) 'Error'
+    }
+    elseif ($result.Code -ne 0) { Show-Message ("拡張機能を入れられませんでした。`n`n" + (($result.Lines | Select-Object -Last 6) -join "`n")) 'Error' }
+}
+
+function Install-Certificates {
+    if (-not (Confirm-Action ("Windows に入っている会社の証明書を、Ubuntu にも入れます。`n`n" +
+        "・Ubuntu の管理者（root）として書き込みます。`n・そのあと Docker を再起動するので、動いている開発環境は止まります。VS Code の作業を保存してから進めてください。`n`nよいですか？"))) { return }
+    $result = Invoke-Backend @('install-certs') -Root
+    if ($result.Code -ne 0) { Show-Message ("証明書を入れられませんでした。`n`n" + (($result.Lines | Select-Object -Last 4) -join "`n")) 'Error'; return }
+    [void](Invoke-Backend @('wait-docker') -Quiet)
+}
+
+$wslConfig = Join-Path $env:USERPROFILE '.wslconfig'
+# Latin-1 keeps every byte of the other lines, whatever encoding the file has.
+$latin1 = [Text.Encoding]::GetEncoding(28591)
+function Read-WslConfig { if (Test-Path $wslConfig) { [IO.File]::ReadAllText($wslConfig, $latin1) } else { '' } }
+function Get-NetworkingMode($text) {
+    $section = ''; $mode = ''
+    foreach ($line in $text -split "`r?`n") {
+        if ($line -match '^(?:\u00EF\u00BB\u00BF)?\s*\[(.+?)\]') { $section = $Matches[1].Trim() }
+        elseif ($section -eq 'wsl2' -and $line -match '^\s*networkingMode\s*=\s*([^\s#]*)') { $mode = $Matches[1] }
+    }
+    $mode
+}
+# Changes only this one setting. An empty mode removes it, which means the default (NAT).
+function Set-NetworkingMode($text, $mode) {
+    $section = ''; $done = -not $mode
+    $lines = @(foreach ($line in $(if ($text) { $text -split "`r?`n" })) {
+        if ($line -match '^(?:\u00EF\u00BB\u00BF)?\s*\[(.+?)\]') { $section = $Matches[1].Trim() }
+        elseif ($section -eq 'wsl2' -and $line -match '^\s*networkingMode\s*=') { continue }
+        $line
+        if (-not $done -and $section -eq 'wsl2') { "networkingMode=$mode"; $done = $true }
+    })
+    if (-not $done) {
+        while ($lines -and -not $lines[-1].Trim()) { $lines = @($lines | Select-Object -SkipLast 1) }
+        $lines += '[wsl2]', "networkingMode=$mode", ''
+    }
+    $lines -join "`r`n"
+}
+function Set-WslNetwork {
+    $text = Read-WslConfig; $mode = Get-NetworkingMode $text
+    if ($text.Contains([string][char]0)) { Show-Message "$wslConfig の文字コードに対応していません。メモ帳で開き、UTF-8 で保存し直してください。" 'Warning'; return }
+    $isProxy = $mode -in 'virtioproxy', 'consomme'
+    $next = if ($isProxy) { '' } else { 'virtioproxy' }
+    $question = if ($isProxy) {
+        "Ubuntu のネットワークは、すでに会社のネットワーク向けの設定（$mode）です。`n`n" +
+        "それでもつながらないときは、Windows のターミナルで「wsl --update」を試すか、会社のネットワークの担当者に相談してください。`n`n元の設定（NAT）に戻しますか？"
+    } else {
+        "Ubuntu の通信を、Windows を通す方式（networkingMode=virtioproxy）に変えます。会社のネットワークや VPN で Ubuntu だけがつながらないときに使います。" +
+        $(if ($mode) { "`n今の設定（$mode）は置き換わります。" }) + "`n`n先に、Windows のブラウザーではつながることを確かめてください。`n`n変えますか？"
+    }
+    if (-not (Confirm-Action ($question + "`n`n※ この PC の WSL 全体の設定です。WSL を再起動するので、Ubuntu と動いている開発環境はすべて止まります。VS Code の作業を保存してから進めてください。"))) { return }
+    try {
+        if (Test-Path $wslConfig) { Copy-Item $wslConfig "$wslConfig.tokotachi-backup" -Force }
+        [IO.File]::WriteAllText($wslConfig, (Set-NetworkingMode $text $next), $latin1)
+    } catch { Show-Message "$wslConfig を書き換えられませんでした。`n`n$($_.Exception.Message)" 'Error'; return }
+    $result = Invoke-Hidden 'wsl.exe' '--shutdown'
+    if ($result.Code -ne 0) { Show-Message '設定は変えましたが、WSL を再起動できませんでした。PC を再起動してください。' 'Warning'; return }
+    [void](Invoke-Backend @('wait-docker') -Quiet)
 }
 
 # Returns the setup items in order. State is ok, ng or wait (a previous item comes first).
@@ -788,8 +853,29 @@ function Get-SetupItems {
         else { New-SetupItem 'WSL と Ubuntu' 'ok' $found.DistributionName }
     }
 
+    $network = Get-Value $check 'network'; $certs = Get-Value $check 'certs'
+    if ($network -eq 'ok') {
+        $mode = Get-NetworkingMode (Read-WslConfig)
+        New-SetupItem 'Ubuntu のネットワーク' 'ok' ('つながります' + $(if ($mode) { "（$mode）" })) '設定を変える' { Set-WslNetwork }
+    } elseif ($network) {
+        $blocked = @($network -split ' ')
+        $detail = if ($certs) { "$($blocked[0]) などにつながりません" } else { 'つながりません' }
+        New-SetupItem 'Ubuntu のネットワーク' 'ng' $detail '直す' { Set-WslNetwork }
+    } else { New-SetupItem 'Ubuntu のネットワーク' 'wait' 'Ubuntu の準備のあとに確認します' }
+    switch ("$certs") {
+        'ok' { New-SetupItem '会社の証明書' 'ok' '問題ありません' }
+        'missing' { New-SetupItem '会社の証明書' 'ng' 'Ubuntu に入っていません' '入れる' { Install-Certificates } }
+        'unavailable' {
+            New-SetupItem '会社の証明書' 'ng' 'Windows に見つかりません' '対処を見る' {
+                Show-Message ("通信を検査している会社の証明書が、Windows に見つかりません。`n`n会社のネットワークの担当者に、通信の検査に使うルート証明書を Windows に入れてもらってください。" +
+                    "そのあとランチャーを開き直すと、ここから Ubuntu に入れられます。") 'Warning'
+            }
+        }
+        default { New-SetupItem '会社の証明書' 'wait' 'ネットワークのあとに確認します' }
+    }
+
     $script:dockerState = $docker
-    switch ($docker) {
+    switch ("$docker") {
         'ok' { New-SetupItem 'Docker' 'ok' '動いています' }
         '' { New-SetupItem 'Docker' 'wait' 'Ubuntu の準備のあとに確認します' }
         default {
@@ -841,12 +927,12 @@ function Get-SetupItems {
 
 function Show-Setup {
     $dialog = New-Object Windows.Forms.Form
-    $dialog.Text = 'セットアップ確認'; $dialog.Font = $form.Font; $dialog.StartPosition = 'CenterParent'; $dialog.ClientSize = '640,402'
+    $dialog.Text = 'セットアップ確認'; $dialog.Font = $form.Font; $dialog.StartPosition = 'CenterParent'; $dialog.ClientSize = '640,486'
     $dialog.FormBorderStyle = 'FixedDialog'; $dialog.MaximizeBox = $false; $dialog.MinimizeBox = $false
     $summary = New-Control Label $dialog 16 14 608 24
-    $panel = New-Control Panel $dialog 0 48 640 294
-    $again = New-Control Button $dialog 374 354 130 32 'もう一度確認'
-    $close = New-Control Button $dialog 514 354 110 32 '閉じる'; $close.DialogResult = 'Cancel'
+    $panel = New-Control Panel $dialog 0 48 640 378
+    $again = New-Control Button $dialog 374 438 130 32 'もう一度確認'
+    $close = New-Control Button $dialog 514 438 110 32 '閉じる'; $close.DialogResult = 'Cancel'
     $dialog.CancelButton = $close
     $update = {
         $summary.Text = '確認しています...'; $panel.Controls.Clear()
