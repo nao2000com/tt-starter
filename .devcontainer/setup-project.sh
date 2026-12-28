@@ -29,6 +29,9 @@ log="$(mktemp)"; trap 'rm -f "$log"' EXIT
 [ -f .claude/skills/create-specification/SKILL.md ] && [ -f .claude/rules/project-instructions.md ] ||
   { echo "Tokotachi のファイルがそろいませんでした。"; exit 1; }
 
+# Stops requests to the AI in a branch that is already merged.
+[ -e .claude/settings.json ] || cp .devcontainer/claude-settings.json .claude/settings.json
+
 # The template and the checker are only for projects that hold common rules.
 if [ "${1:-}" = common-rules ]; then cp -r templates/common-rules/. .; else git rm -rq --ignore-unmatch tools/common-rules; fi
 git rm -rq --ignore-unmatch templates docs

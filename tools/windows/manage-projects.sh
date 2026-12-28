@@ -635,12 +635,16 @@ case "$command" in
       rm -rf .git; git init -q -b main; git -c core.safecrlf=false add -A
       git -c user.name="$1" -c user.email="$2" commit -q -m "Initial commit"' _ "$owner" "$email"
     if [ "$service" = gitlab ]; then
-      gitlab_api projects --method POST -f name="$project" -f path="$project" -f visibility=private "${options[@]}" >/dev/null ||
+      gitlab_api projects --method POST -f name="$project" -f path="$project" -f visibility=private \
+        -F remove_source_branch_after_merge=true "${options[@]}" >/dev/null ||
         fail "GitLab にリポジトリを作れませんでした: $target/$project"
       url="$gitlab/$target/$project"
     else
       tools "$image" gh repo create "$target/$project" --private ||
         fail "GitHub にリポジトリを作れませんでした: $target/$project"
+      # GitHub deletes a branch once it is merged. Without this only the tidying is missing.
+      tools "$image" gh api --silent --method PATCH "repos/$target/$project" -F delete_branch_on_merge=true ||
+        echo "マージ後にブランチを自動で消す設定は、入れられませんでした。"
       url="https://github.com/$target/$project"
     fi
     in_project git remote add origin "$url.git"

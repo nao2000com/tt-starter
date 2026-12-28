@@ -11,6 +11,8 @@ select { color: var(--vscode-dropdown-foreground); background: var(--vscode-drop
 textarea { resize: vertical; line-height: 1.5; }
 textarea::placeholder { color: var(--vscode-input-placeholderForeground); }
 :focus-visible { outline: 1px solid var(--vscode-focusBorder); outline-offset: -1px; }
+h2 { margin: 8px 0 4px; font-size: 1.25em; line-height: 1.4; }
+ol { margin: 0; padding-left: 1.6em; line-height: 1.7; }
 .help { color: var(--vscode-descriptionForeground); }
 .missing {
   margin-top: 8px; padding: 8px; border-left: 3px solid var(--vscode-editorWarning-foreground);
@@ -23,7 +25,7 @@ button {
   padding: 6px 12px; font: inherit; border: none; border-radius: 3px; cursor: pointer;
   color: var(--vscode-button-foreground); background: var(--vscode-button-background);
 }
-button[type=submit], #new { flex: 1; white-space: nowrap; }
+button[type=submit], #new, .wide { flex: 1; white-space: nowrap; }
 button:hover:enabled { background: var(--vscode-button-hoverBackground); }
 button.secondary { color: var(--vscode-button-secondaryForeground); background: var(--vscode-button-secondaryBackground); }
 button.secondary:hover:enabled { background: var(--vscode-button-secondaryHoverBackground); }

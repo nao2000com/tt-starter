@@ -3,6 +3,8 @@
 const crypto = require('node:crypto');
 const fs = require('node:fs/promises');
 const path = require('node:path');
+const { promisify } = require('node:util');
+const execFile = promisify(require('node:child_process').execFile);
 const vscode = require('vscode');
 const { groups, compose } = require('./compose');
 
@@ -61,8 +63,65 @@ async function openAi(ai, text, current) {
   }
 }
 
+const steps = '1. この VS Code を閉じます。\n2. ランチャーで、右の「追加...」から新しいブランチを作ります。\n3. 新しいブランチを VS Code で開いて、作業を始めます。';
+const closeLabel = 'VS Code を閉じる'; const carryLabel = '残りの変更を引き継ぐ';
+const close = () => vscode.commands.executeCommand('workbench.action.closeWindow');
+
+// Watches whether the branch is merged, because later changes would not reach main.
+class MergeWatch {
+  constructor() { this.state = 'active'; this.changed = new vscode.EventEmitter(); this.warned = 0; }
+
+  async check() {
+    const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+    if (!root || this.checking) return;
+    this.checking = true;
+    try {
+      const { stdout } = await execFile('bash', ['.devcontainer/check-merged.sh'], { cwd: root, timeout: 40000 });
+      const { state = 'active', branch, base } = Object.fromEntries(stdout.trim().split('\n').map((line) => line.split(/=(.*)/s)));
+      const before = this.state;
+      Object.assign(this, { root, state, branch, base });
+      if (state !== before) this.changed.fire();
+      if (before === 'active' && state !== 'active') this.warn();
+    } catch (error) { console.error(error); } finally { this.checking = false; }
+  }
+
+  async warn() {
+    if (this.state === 'active' || this.open || Date.now() - this.warned < 120000) return;
+    this.open = true;
+    const left = this.state === 'leftover';
+    const answer = await vscode.window.showWarningMessage('このブランチでは、もう作業を続けられません。', { modal: true, detail:
+      `${this.branch} は、main にマージ済みです。ここで変更しても、main には入りません。\n\n${steps}${
+        left ? `\n\nマージのあとに加えた変更が残っています。先に「${carryLabel}」を押してください。` : ''}` }, left ? carryLabel : closeLabel);
+    this.open = false; this.warned = Date.now();
+    if (answer === closeLabel) await close();
+    if (answer === carryLabel) await this.carry();
+  }
+
+  // Records the rest in this branch. The AI of the new branch then takes it over from there.
+  async carry() {
+    try {
+      await vscode.workspace.saveAll(false);
+      const git = (...parameters) => execFile('git', parameters, { cwd: this.root });
+      if ((await git('status', '--porcelain')).stdout.trim()) {
+        await git('add', '-A');
+        await git('commit', '-m', `マージ後の変更（${this.branch}）`);
+      }
+      const { stdout } = await git('rev-parse', 'HEAD');
+      await vscode.env.clipboard.writeText(`ブランチ \`${this.branch}\` に、main へのマージのあとに加えた変更が残っています。\n` +
+        `\`git log ${this.base.slice(0, 12)}..${stdout.trim().slice(0, 12)}\` のコミットだけを、今のブランチに取り込んでください（同じリポジトリなので、cherry-pick できます）。\n` +
+        '取り込んだら、変更の内容を説明してください。push はまだしないでください。');
+      const answer = await vscode.window.showInformationMessage('残りの変更を記録し、引き継ぎの文章をコピーしました。', { modal: true,
+        detail: `${steps}\n4. 新しいブランチの AI の入力欄で Ctrl+V を押し、送信します。` }, closeLabel);
+      if (answer === closeLabel) await close();
+    } catch (error) {
+      console.error(error);
+      vscode.window.showErrorMessage(`残りの変更を記録できませんでした。変更は消えていません。${error.stderr || error.message}`, { modal: true });
+    }
+  }
+}
+
 class Menu {
-  constructor(context) { this.context = context; }
+  constructor(context, watch) { this.context = context; this.watch = watch; }
 
   resolveWebviewView(view) {
     const { webview } = view;
@@ -81,6 +140,7 @@ class Menu {
 </html>`;
 
     let sent;
+    const sendMerged = () => webview.postMessage({ type: 'merged', state: this.watch.state, branch: this.watch.branch });
     const sendDocuments = async () => {
       const message = { type: 'documents', documents: await findDocuments(), conditions: await findConditions() };
       if (JSON.stringify(message) === sent) return;
@@ -91,16 +151,22 @@ class Menu {
     const timer = setInterval(() => { if (view.visible) sendDocuments(); }, 3000);
     const subscriptions = [
       { dispose: () => clearInterval(timer) },
+      this.watch.changed.event(sendMerged),
       webview.onDidReceiveMessage(async (message) => {
         if (message.type === 'ready') {
           webview.postMessage({ type: 'menu', groups, ai: this.context.globalState.get('ai', 'claude') });
           // The page starts empty, also when it is shown again.
           sent = undefined;
+          sendMerged();
           await sendDocuments();
         } else if (message.type === 'ai') {
           await this.context.globalState.update('ai', message.ai);
         } else if (message.type === 'open') {
           await openAi(message.choice.ai, compose(message.choice), message.current);
+        } else if (message.type === 'close') {
+          await close();
+        } else if (message.type === 'carry') {
+          await this.watch.carry();
         } else if (message.type === 'copy') {
           await vscode.env.clipboard.writeText(compose(message.choice));
           vscode.window.setStatusBarMessage('AI への文章をコピーしました。', 4000);
@@ -112,7 +178,13 @@ class Menu {
 }
 
 async function activate(context) {
-  context.subscriptions.push(vscode.window.registerWebviewViewProvider('tokotachiMenu', new Menu(context)));
+  const watch = new MergeWatch();
+  const timer = setInterval(() => { if (vscode.window.state.focused) watch.check(); }, 60000);
+  context.subscriptions.push(vscode.window.registerWebviewViewProvider('tokotachiMenu', new Menu(context, watch)),
+    { dispose: () => clearInterval(timer) },
+    vscode.window.onDidChangeWindowState(({ focused }) => { if (focused) watch.check(); }),
+    vscode.workspace.onDidSaveTextDocument(() => watch.warn()));
+  watch.check();
   // Shown once for each branch. After that VS Code remembers whether it was open.
   if (!context.workspaceState.get('shown')) {
     await vscode.commands.executeCommand('tokotachiMenu.focus');

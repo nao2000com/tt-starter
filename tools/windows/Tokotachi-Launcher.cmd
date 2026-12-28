@@ -654,12 +654,16 @@ case "$command" in
       rm -rf .git; git init -q -b main; git -c core.safecrlf=false add -A
       git -c user.name="$1" -c user.email="$2" commit -q -m "Initial commit"' _ "$owner" "$email"
     if [ "$service" = gitlab ]; then
-      gitlab_api projects --method POST -f name="$project" -f path="$project" -f visibility=private "${options[@]}" >/dev/null ||
+      gitlab_api projects --method POST -f name="$project" -f path="$project" -f visibility=private \
+        -F remove_source_branch_after_merge=true "${options[@]}" >/dev/null ||
         fail "GitLab にリポジトリを作れませんでした: $target/$project"
       url="$gitlab/$target/$project"
     else
       tools "$image" gh repo create "$target/$project" --private ||
         fail "GitHub にリポジトリを作れませんでした: $target/$project"
+      # GitHub deletes a branch once it is merged. Without this only the tidying is missing.
+      tools "$image" gh api --silent --method PATCH "repos/$target/$project" -F delete_branch_on_merge=true ||
+        echo "マージ後にブランチを自動で消す設定は、入れられませんでした。"
       url="https://github.com/$target/$project"
     fi
     in_project git remote add origin "$url.git"
@@ -954,7 +958,7 @@ RUN if [ -d /tmp/tokotachi-menu ]; then \
     fi
 '@
     'version.txt' = @'
-0.14.3
+0.15.0
 '@
     'check.js' = @'
 // Checks the form of shared rules and looks for things that do not belong in them.
@@ -1772,18 +1776,24 @@ function Update-Branches($branch) {
 
 # Offers to delete the branches whose pull request is merged. Declined ones stay marked in the list,
 # and so do those with knowledge notes that would be lost.
-function Remove-MergedBranches {
-    $log.AppendText("マージ済みのブランチを調べています...`r`n")
+# With -Quiet, used when the window comes back to the front, it speaks only about branches
+# that it has not asked about yet.
+$script:asked = @(); $script:lookForMerged = $false; $script:mergedWatch = [Diagnostics.Stopwatch]::StartNew()
+function Remove-MergedBranches([switch]$Quiet) {
+    $script:mergedWatch.Restart()
+    if (-not $Quiet) { $log.AppendText("マージ済みのブランチを調べています...`r`n"); $script:asked = @() }
     $found = @((Invoke-Backend @('merged') -Quiet).Lines | Where-Object { $_ -match "^(merged|kept)`t" } | ForEach-Object {
         $f = $_ -split "`t"; [pscustomobject]@{ Kept = $f[0] -eq 'kept'; Project = $f[1]; Branch = $f[2]; Ignored = @($f[3] -split '\|' | Where-Object { $_ }) }
     })
     $script:merged = @($found | ForEach-Object { "$($_.Project)/$($_.Branch)" })
+    $found = @($found | Where-Object { "$($_.Project)/$($_.Branch)" -notin $script:asked })
+    $script:asked += @($found | ForEach-Object { "$($_.Project)/$($_.Branch)" })
     foreach ($m in $found | Where-Object Kept) {
         $log.AppendText("未整理の知識メモなどがあるため、片付けずに残します: $($m.Project) / $($m.Branch)`r`n")
     }
     if ($found) { Update-Branches $branchList.SelectedItem }
     $found = @($found | Where-Object { -not $_.Kept })
-    if (-not $found) { $log.AppendText("片付けるブランチは見つかりませんでした。`r`n"); return }
+    if (-not $found) { if (-not $Quiet) { $log.AppendText("片付けるブランチは見つかりませんでした。`r`n") }; return }
     $text = "マージ済みのブランチが $($found.Count) つあります。PC から片付けますか？`n"
     foreach ($m in $found | Select-Object -First 10) {
         $text += "`n・$($m.Project) / $($m.Branch)"
@@ -1828,6 +1838,7 @@ function Open-Branch {
     $uri = Get-FolderUri $project $branch
     Start-Process $code -ArgumentList '--folder-uri', $uri
     Start-Approval $project
+    $script:lookForMerged = $true
     $log.AppendText("VS Code で開いています: $project / $branch`r`n")
 }
 
@@ -2452,6 +2463,10 @@ $setup.Add_Click({ Show-Setup })
 $shortcut.Add_Click({ New-DesktopShortcut })
 $versionTimer.Add_Tick({ Show-NewVersion })
 $newVersion.Add_LinkClicked({ Get-NewVersion })
+# Coming back from VS Code. The timer lets the window finish its activation first.
+$returnTimer = New-Object Windows.Forms.Timer; $returnTimer.Interval = 300
+$returnTimer.Add_Tick({ $returnTimer.Stop(); if ($form.CanFocus -and -not $script:busy) { Remove-MergedBranches -Quiet } })
+$form.Add_Activated({ if ($script:lookForMerged -and -not $script:busy -and $script:mergedWatch.Elapsed.TotalSeconds -gt 30) { $returnTimer.Start() } })
 $refresh.Add_Click({ Update-List; Remove-MergedBranches; Show-RulesNews })
 $form.Add_Shown({ Start-VersionCheck; if (Get-Distro) { Update-List; Remove-MergedBranches; Show-RulesNews } else { Update-Buttons; Show-Setup } })
 $form.Add_FormClosing({ if ($script:busy) { $_.Cancel = $true; Show-Message '処理が終わるまでお待ちください。' } })
