@@ -43,16 +43,27 @@ check_project() {
     fail "$dir は、このランチャーで扱えるプロジェクトではありません。"
 }
 
+# Turns the output of docker build (BuildKit or the older builder) into "準備中: 3 / 15".
+build_progress() {
+  local line step last=
+  while IFS= read -r line; do
+    if [[ "$line" =~ ^#[0-9]+\ \[[^]]*\ ?([0-9]+)/([0-9]+)\] ]] || [[ "$line" =~ ^Step\ ([0-9]+)/([0-9]+) ]]; then
+      step="${BASH_REMATCH[1]} / ${BASH_REMATCH[2]}"
+      if [ "$step" != "$last" ]; then echo "準備中: $step"; last="$step"; fi
+    fi
+  done
+}
+
 prepare_image() {
   [ "$(id -u)" = 1000 ] || fail "WSL のユーザー ID が 1000 ではないため、対応していません。"
   docker info >/dev/null 2>&1 || fail "Docker を使えません。「セットアップ確認」を開いてください。"
   if ! docker image inspect "$image" >/dev/null 2>&1; then
-    echo "道具のイメージを準備しています（初回は数分かかります）..."
+    echo "道具のイメージを準備しています（初回は数分から数十分かかります）..."
     local context log
     context="$(mktemp -d)"; log="$context.log"
     cp "$dockerfile" "$context/Dockerfile"
     if [ -n "$certificates" ]; then cp "$certificates" "$context/"; fi
-    if ! docker build -t "$image" "$context" >"$log" 2>&1; then
+    if ! timeout 3600 docker build -t "$image" "$context" 2>&1 | tee "$log" | build_progress; then
       tail -n 5 "$log"
       if grep -qiE 'x509|certificate' "$log"; then
         echo "証明書のエラーです。「セットアップ確認」で「会社の証明書」を確かめてください。すでに OK なら、PC を再起動してください。"

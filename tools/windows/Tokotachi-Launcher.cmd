@@ -62,16 +62,27 @@ check_project() {
     fail "$dir は、このランチャーで扱えるプロジェクトではありません。"
 }
 
+# Turns the output of docker build (BuildKit or the older builder) into "準備中: 3 / 15".
+build_progress() {
+  local line step last=
+  while IFS= read -r line; do
+    if [[ "$line" =~ ^#[0-9]+\ \[[^]]*\ ?([0-9]+)/([0-9]+)\] ]] || [[ "$line" =~ ^Step\ ([0-9]+)/([0-9]+) ]]; then
+      step="${BASH_REMATCH[1]} / ${BASH_REMATCH[2]}"
+      if [ "$step" != "$last" ]; then echo "準備中: $step"; last="$step"; fi
+    fi
+  done
+}
+
 prepare_image() {
   [ "$(id -u)" = 1000 ] || fail "WSL のユーザー ID が 1000 ではないため、対応していません。"
   docker info >/dev/null 2>&1 || fail "Docker を使えません。「セットアップ確認」を開いてください。"
   if ! docker image inspect "$image" >/dev/null 2>&1; then
-    echo "道具のイメージを準備しています（初回は数分かかります）..."
+    echo "道具のイメージを準備しています（初回は数分から数十分かかります）..."
     local context log
     context="$(mktemp -d)"; log="$context.log"
     cp "$dockerfile" "$context/Dockerfile"
     if [ -n "$certificates" ]; then cp "$certificates" "$context/"; fi
-    if ! docker build -t "$image" "$context" >"$log" 2>&1; then
+    if ! timeout 3600 docker build -t "$image" "$context" 2>&1 | tee "$log" | build_progress; then
       tail -n 5 "$log"
       if grep -qiE 'x509|certificate' "$log"; then
         echo "証明書のエラーです。「セットアップ確認」で「会社の証明書」を確かめてください。すでに OK なら、PC を再起動してください。"
@@ -941,7 +952,7 @@ RUN if [ -d /tmp/tokotachi-menu ]; then \
     fi
 '@
     'version.txt' = @'
-0.14.1
+0.14.2
 '@
     'check.js' = @'
 // Checks the form of shared rules and looks for things that do not belong in them.
@@ -1620,8 +1631,11 @@ function Get-Distro {
 }
 
 # Runs a console program without freezing the window. Returns the exit code and output lines.
+# The setup window covers the log, so it shows the latest line and the time itself.
+$script:setupStatus = $null
 function Invoke-Hidden($file, $arguments, [switch]$Quiet) {
     Set-Busy $true
+    $watch = [Diagnostics.Stopwatch]::StartNew(); $latest = '処理しています'
     try {
         $info = New-Object Diagnostics.ProcessStartInfo $file
         $info.Arguments = $arguments
@@ -1634,17 +1648,21 @@ function Invoke-Hidden($file, $arguments, [switch]$Quiet) {
         $read = $process.StandardOutput.ReadLineAsync()
         while ($true) {
             if (-not $read.IsCompleted) {
+                if ($script:setupStatus -and -not $Quiet) {
+                    $text = "$latest`n経過 $($watch.Elapsed.ToString('mm\:ss'))"
+                    if ($script:setupStatus.Text -ne $text) { $script:setupStatus.Text = $text }
+                }
                 [Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 30; continue
             }
             if ($null -eq $read.Result) { break }
             $lines.Add($read.Result)
             # Lines such as "owner=name" are data for this window, not messages for the user.
-            if (-not $Quiet -and $read.Result -cnotmatch '^[a-z]+=') { $log.AppendText($read.Result + "`r`n") }
+            if (-not $Quiet -and $read.Result -cnotmatch '^[a-z]+=') { $log.AppendText($read.Result + "`r`n"); $latest = $read.Result }
             $read = $process.StandardOutput.ReadLineAsync()
         }
         $process.WaitForExit()
         [pscustomobject]@{ Code = $process.ExitCode; Lines = $lines.ToArray() }
-    } finally { Set-Busy $false }
+    } finally { Set-Busy $false; if ($script:setupStatus) { $script:setupStatus.Text = '' } }
 }
 function Invoke-Backend([string[]]$arguments, [switch]$Quiet, [switch]$Root) {
     $found = Get-Distro
@@ -2366,6 +2384,7 @@ function Show-Setup {
     $dialog.FormBorderStyle = 'FixedDialog'; $dialog.MaximizeBox = $false; $dialog.MinimizeBox = $false
     $summary = New-Control Label $dialog 16 14 608 24
     $panel = New-Control Panel $dialog 0 48 640 378
+    $script:setupStatus = New-Control Label $dialog 16 434 350 44
     $again = New-Control Button $dialog 374 438 130 32 'もう一度確認'
     $close = New-Control Button $dialog 514 438 110 32 '閉じる'; $close.DialogResult = 'Cancel'
     $dialog.CancelButton = $close
@@ -2392,7 +2411,7 @@ function Show-Setup {
     $again.Add_Click({ & $update })
     $dialog.Add_Shown({ & $update })
     $dialog.Add_FormClosing({ if ($script:busy) { $_.Cancel = $true } })
-    [void]$dialog.ShowDialog($form); $dialog.Dispose()
+    [void]$dialog.ShowDialog($form); $script:setupStatus = $null; $dialog.Dispose()
     if (Get-Distro) { Update-List }
 }
 
