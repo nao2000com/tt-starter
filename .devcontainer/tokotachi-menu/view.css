@@ -18,12 +18,12 @@ textarea::placeholder { color: var(--vscode-input-placeholderForeground); }
 }
 .check { display: flex; align-items: flex-start; gap: 6px; font-weight: normal; line-height: 1.5; cursor: pointer; }
 .check input { flex: none; margin: 3px 0 0; }
-.buttons { display: flex; gap: 6px; margin-top: 10px; }
+.buttons { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
 button {
   padding: 6px 12px; font: inherit; border: none; border-radius: 3px; cursor: pointer;
   color: var(--vscode-button-foreground); background: var(--vscode-button-background);
 }
-button[type=submit] { flex: 1; }
+button[type=submit], #new { flex: 1; white-space: nowrap; }
 button:hover:enabled { background: var(--vscode-button-hoverBackground); }
 button.secondary { color: var(--vscode-button-secondaryForeground); background: var(--vscode-button-secondaryBackground); }
 button.secondary:hover:enabled { background: var(--vscode-button-secondaryHoverBackground); }

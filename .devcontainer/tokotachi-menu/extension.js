@@ -30,10 +30,26 @@ async function findConditions() {
   return { ownsRules: await exists('rules/tt-rules.json'), usesRules: await exists('shared/common-rules/index.md') };
 }
 
-async function openAi(ai, text) {
+const hasClaudeTab = () => vscode.window.tabGroups.all.some((group) =>
+  group.tabs.some((tab) => String(tab.input?.viewType).includes('claudeVSCodePanel')));
+
+// Claude Code takes a text only for a new session. For the one in use, this moves to its
+// input field and pastes. Nothing tells whether that worked, so the text stays copied.
+async function pasteIntoClaude(text) {
+  await vscode.env.clipboard.writeText(text);
+  // The argument keeps Claude Code from adding what is selected in the editor.
+  await vscode.commands.executeCommand('claude-vscode.focus', 'fromElsewhere');
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  await vscode.commands.executeCommand('editor.action.clipboardPasteAction');
+  vscode.window.setStatusBarMessage('今の会話に入れました。入っていなければ、入力欄で Ctrl+V を押してください。', 10000);
+}
+
+async function openAi(ai, text, current) {
   try {
     if (ai === 'copilot') {
       await vscode.commands.executeCommand('workbench.action.chat.open', { mode: 'agent', query: text, isPartialQuery: true });
+    } else if (current && hasClaudeTab()) {
+      await pasteIntoClaude(text);
     } else {
       // The arguments are the session (none: a new one) and the text for its input field.
       await vscode.commands.executeCommand('claude-vscode.editor.open', undefined, text);
@@ -84,7 +100,7 @@ class Menu {
         } else if (message.type === 'ai') {
           await this.context.globalState.update('ai', message.ai);
         } else if (message.type === 'open') {
-          await openAi(message.choice.ai, compose(message.choice));
+          await openAi(message.choice.ai, compose(message.choice), message.current);
         } else if (message.type === 'copy') {
           await vscode.env.clipboard.writeText(compose(message.choice));
           vscode.window.setStatusBarMessage('AI への文章をコピーしました。', 4000);

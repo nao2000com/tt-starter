@@ -30,7 +30,7 @@ function render() {
   parts.push(element('label', { htmlFor: 'ai' }, '使う AI'), select('ai', [
     element('option', { value: 'claude' }, 'Claude Code'),
     element('option', { value: 'copilot' }, 'GitHub Copilot'),
-  ], ai, (value) => { ai = value; vscode.postMessage({ type: 'ai', ai }); }));
+  ], ai, (value) => { ai = value; vscode.postMessage({ type: 'ai', ai }); render(); document.getElementById('ai').focus(); }));
 
   parts.push(element('label', { htmlFor: 'task' }, 'やること'), select('task', shown.map((group) =>
     element('optgroup', { label: group.group }, ...group.tasks.map((each) => element('option', { value: each.id }, each.label)))),
@@ -54,7 +54,9 @@ function render() {
   }
 
   const buttons = [
-    element('button', { type: 'submit' }, 'AI の入力欄に入れる'),
+    element('button', { type: 'submit' }, ai === 'claude' ? '今の会話に入れる' : 'AI の入力欄に入れる'),
+    // Copilot always uses the chat that is open.
+    ...(ai === 'claude' ? [element('button', { type: 'button', id: 'new', className: 'secondary' }, '新しい会話に入れる')] : []),
     element('button', { type: 'button', id: 'copy', className: 'secondary' }, 'コピー'),
   ];
   const updateButtons = () => {
@@ -79,20 +81,24 @@ function render() {
     }
   }
   parts.push(element('div', { className: 'buttons' }, ...buttons),
+    ...(ai === 'claude' ? [element('p', { className: 'help' }, '話した内容を使うときは「今の会話」、仕様書や計画から始めるときは「新しい会話」を選びます。')] : []),
     element('p', { className: 'help' }, 'まだ送信はしません。AI の入力欄で文章を確かめてから送信してください。'));
   form.replaceChildren(...parts);
   updateButtons();
 }
 
-function send(type) {
+function send(type, current) {
   const task = groups.flatMap((group) => group.tasks).find((each) => each.id === state.task);
   const checks = (state.checks[state.task] ?? []).filter((index) => applies(task.checks[index]));
-  vscode.postMessage({ type, choice: {
+  vscode.postMessage({ type, current, choice: {
     task: state.task, ai, file: document.getElementById('file')?.value, input: state.inputs[state.task], checks,
   } });
 }
-form.addEventListener('submit', (event) => { event.preventDefault(); send('open'); });
-form.addEventListener('click', (event) => { if (event.target.id === 'copy') send('copy'); });
+form.addEventListener('submit', (event) => { event.preventDefault(); send('open', true); });
+form.addEventListener('click', (event) => { 
+  if (event.target.id === 'new') send('open', false);
+  if (event.target.id === 'copy') send('copy');
+});
 
 window.addEventListener('message', ({ data }) => {
   if (data.type === 'menu') ({ groups, ai } = data);
