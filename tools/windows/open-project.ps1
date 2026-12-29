@@ -35,7 +35,7 @@ function Update-Certificates {
     if ($text) { [IO.File]::WriteAllText($file, $text) } elseif (Test-Path $file) { Remove-Item $file }
 }
 Update-Certificates
-$script:items = @(); $script:merged = @(); $script:outdated = @(); $script:srcDir = ''; $script:gitlab = ''; $script:busy = $false
+$script:items = @(); $script:merged = @(); $script:outdated = @(); $script:srcDir = ''; $script:gitlab = ''; $script:busy = $false; $script:closed = @()
 
 function New-Control($type, $parent, $x, $y, $w, $h, $text = '') {
     $c = New-Object "Windows.Forms.$type"
@@ -48,10 +48,22 @@ $form.Text = "$appTitle $version"; $form.ClientSize = '640,580'; $form.StartPosi
 $form.FormBorderStyle = 'FixedSingle'; $form.MaximizeBox = $false
 $form.Font = New-Object Drawing.Font('Yu Gothic UI', 10)
 
-[void](New-Control Label $form 16 12 290 22 'プロジェクト')
+$projectTitle = New-Control Label $form 16 12 290 22 'プロジェクト'
 [void](New-Control Label $form 334 12 290 22 'ブランチ（ダブルクリックで開く）')
-$projectList = New-Control ListBox $form 16 36 290 200
+$projectList = New-Control TreeView $form 16 36 290 200
+$projectList.HideSelection = $false; $projectList.ShowLines = $false; $projectList.FullRowSelect = $true
+$projectList.ShowNodeToolTips = $true; $projectList.ItemHeight = 20; $projectList.Indent = 16
 $branchList = New-Control ListBox $form 334 36 290 200
+$projectList.Height = $branchList.Height
+# Windows shows the chosen project only in a pale gray while another control is in use.
+$projectList.DrawMode = 'OwnerDrawText'
+$projectList.Add_DrawNode({
+    $_.DrawDefault = $_.Node -ne $projectList.SelectedNode -or -not $projectList.Enabled
+    if ($_.DrawDefault -or $_.Bounds.Height -eq 0) { return }
+    $area = New-Object Drawing.Rectangle $_.Bounds.X, $_.Bounds.Y, ($projectList.ClientSize.Width - $_.Bounds.X), $_.Bounds.Height
+    $_.Graphics.FillRectangle([Drawing.SystemBrushes]::Highlight, $area)
+    [Windows.Forms.TextRenderer]::DrawText($_.Graphics, $_.Node.Text, $projectList.Font, $area, [Drawing.SystemColors]::HighlightText, 'Left, VerticalCenter, NoPrefix, EndEllipsis')
+})
 $addProject = New-Control Button $form 16 244 66 32 '追加...'
 $deleteProject = New-Control Button $form 88 244 142 32 'プロジェクトを削除'
 $openWeb = New-Control Button $form 236 244 70 32 'GitHub'
@@ -123,12 +135,12 @@ function Set-Busy([bool]$busy) {
     Update-Buttons
 }
 function Update-Buttons {
-    $hasProject = -not $script:busy -and $null -ne $projectList.SelectedItem
+    $hasProject = -not $script:busy -and $null -ne (Get-Project)
     $hasBranch = $hasProject -and $null -ne $branchList.SelectedItem
     foreach ($c in $deleteProject, $openWeb, $addBranch, $updateProject, $rulesMain, $rulesStop, $auto) { $c.Enabled = $hasProject }
     foreach ($c in $deleteBranch, $open) { $c.Enabled = $hasBranch }
-    $openWeb.Text = Get-Service $projectList.SelectedItem
-    $auto.Checked = (Get-AutoItem $projectList.SelectedItem).Value -eq 'on'
+    $openWeb.Text = Get-Service (Get-Project)
+    $auto.Checked = (Get-AutoItem (Get-Project)).Value -eq 'on'
     Update-Rules
 }
 function Get-AutoItem($project) {
@@ -143,7 +155,7 @@ function Get-RulesState($project) {
     # Only a repository on the service of the project can be updated from here.
     $repository = if ($url.StartsWith($base)) { $url.Substring($base.Length) } else { '' }
     [pscustomobject]@{
-        Kind = $row.Value; Day = $day; Branch = $branch; Repository = $repository
+        Kind = $row.Value; Url = $url; Day = $day; Branch = $branch; Repository = $repository
         Source = if ($repository) { $repository } elseif ($url) { $url } else { '取り込み元が不明' }
         # Merged on the server, but main on this PC is still the old one.
         Behind = $behind -or ($branch -and "$project/$branch" -in $script:merged)
@@ -151,9 +163,15 @@ function Get-RulesState($project) {
 }
 # Shows the state of the common rules and only the buttons that make sense for it.
 function Update-Rules {
-    $state = Get-RulesState $projectList.SelectedItem
+    $state = Get-RulesState (Get-Project)
     $main = ''; $stop = $false
-    if (-not $state) { $text = '' }
+    if (-not $state) {
+        $text = ''; $node = $projectList.SelectedNode
+        if ($node -and $node.Nodes.Count) {
+            $text = if ($node.ToolTipText) { "共通ルール: $($node.ToolTipText)" } else { '共通ルールを使っていないプロジェクト' }
+            $text += "`nこの PC にあるプロジェクト: $($node.Nodes.Count) 個"
+        }
+    }
     elseif ($state.Kind -eq 'own') { $text = "共通ルール: このプロジェクトで書いています`nほかのプロジェクトに配るためのルールです" }
     else {
         $used = $state.Kind -eq 'used'
@@ -164,7 +182,7 @@ function Update-Rules {
             $text += "`n${what}の取り込み待ち（main に入ると反映されます）"; $main = 'ブランチを開く'
         } elseif ($used) {
             $stop = $true
-            if ($projectList.SelectedItem -in $script:outdated) { $text += "`n新しい版があります"; $main = '更新する...' }
+            if ((Get-Project) -in $script:outdated) { $text += "`n新しい版があります"; $main = '更新する...' }
             elseif ($state.Day) { $text += "`n$($state.Day) に検査した版" }
         } else { $text += "`n会社やチームの決まりを AI に守らせることができます（任意）"; $main = '適用する...' }
     }
@@ -297,7 +315,7 @@ function Get-Service($project) {
     if ($script:gitlab -and $url.StartsWith("$script:gitlab/")) { 'GitLab' } else { 'GitHub' }
 }
 function Update-List($project, $branch) {
-    if (-not $project) { $project = $projectList.SelectedItem }
+    if (-not $project) { $project = (Get-Project) }
     $result = Invoke-Backend @('list') -Quiet
     if ($result.Code -ne 0) { Show-Message ("一覧を取得できませんでした。`n`n" + ($result.Lines -join "`n")) 'Error'; return }
     $script:items = @($result.Lines | ForEach-Object {
@@ -307,16 +325,57 @@ function Update-List($project, $branch) {
     $script:gitlab = "$(($script:items | Where-Object Kind -eq 'gitlab').Project)"
     $existing = @($script:items | Where-Object Kind -eq 'branch' | ForEach-Object { "$($_.Project)/$($_.Value)" })
     $script:merged = @($script:merged | Where-Object { $_ -in $existing })
-    $projectList.Items.Clear(); $branchList.Items.Clear()
-    foreach ($i in $script:items | Where-Object Kind -eq 'project') { [void]$projectList.Items.Add($i.Project) }
-    if ($project -and $projectList.Items.Contains($project)) { $projectList.SelectedItem = $project }
-    elseif ($projectList.Items.Count) { $projectList.SelectedIndex = 0 }
-    if ($branch -and $branchList.Items.Contains($branch)) { $branchList.SelectedItem = $branch }
-    Update-Buttons
+    Update-Tree $project
+    Update-Branches $branch
 }
+# Lists the projects below the common rules that they use. Only the view is a tree: the folders
+# and the repositories are side by side. Without any common rules it is a plain list.
+function Update-Tree($project) {
+    $heading = if (-not $project -and $projectList.SelectedNode) { $projectList.SelectedNode.Name }
+    $entries = @(foreach ($i in $script:items | Where-Object Kind -eq 'project') {
+        $state = Get-RulesState $i.Project; $key = ''; $source = ''; $note = ''; $order = 1
+        if ($state.Kind -eq 'own') { $key = if ($i.Value) { $i.Value } else { $i.Project }; $source = $key -replace '^https?://[^/]+/'; $note = 'ルールを書く場所'; $order = 0 }
+        elseif ($state.Kind -eq 'used') { $key = if ($state.Url) { $state.Url } else { '?' }; $source = $state.Source }
+        if ($state.Behind) { $note = '反映待ち' }
+        elseif ($state.Branch) { $note = if ($state.Branch -eq 'stop-common-rules') { '取り外し待ち' } elseif ($key) { '更新待ち' } else { '適用待ち' } }
+        elseif ($i.Project -in $script:outdated) { $note = '新しい版あり' }
+        [pscustomobject]@{ Project = $i.Project; Key = $key.ToLower(); Source = $source; Order = $order
+            Text = if ($note) { "$($i.Project)（$note）" } else { $i.Project } }
+    })
+    $groups = @($entries | Where-Object Key | Group-Object Key | ForEach-Object {
+        $source = $_.Group[0].Source
+        [pscustomobject]@{ Key = $_.Name; Source = $source; Text = ($source -split '/')[-1]; Entries = @($_.Group | Sort-Object Order, Project) }
+    })
+    # The short name is enough unless two owners use the same one.
+    foreach ($same in $groups | Group-Object Text | Where-Object Count -gt 1) { foreach ($g in $same.Group) { $g.Text = $g.Source } }
+    $groups = @($groups | Sort-Object Text)
+    $rest = @($entries | Where-Object { -not $_.Key })
+    $projectTitle.Text = if ($groups) { 'プロジェクト（共通ルールごと）' } else { 'プロジェクト' }
+    if ($groups -and $rest) { $groups += [pscustomobject]@{ Key = '-'; Source = ''; Text = '共通ルールなし'; Entries = $rest } }
+    $add = { param($nodes, $entry) $node = $nodes.Add($entry.Project, $entry.Text); $node.Tag = $entry.Project; $node.ToolTipText = $entry.Text }
+    $script:filling = $true
+    $projectList.BeginUpdate()
+    try {
+        $projectList.Nodes.Clear(); $projectList.ShowRootLines = [bool]$groups
+        foreach ($g in $groups) {
+            # A project cannot have a name with a colon.
+            $node = $projectList.Nodes.Add(":$($g.Key)", $g.Text); $node.ToolTipText = $g.Source
+            foreach ($entry in $g.Entries) { & $add $node.Nodes $entry }
+            if ($node.Name -notin $script:closed) { $node.Expand() }
+        }
+        if (-not $groups) { foreach ($entry in $rest) { & $add $projectList.Nodes $entry } }
+        $selected = @($projectList.Nodes.Find("$(if ($project) { $project } else { $heading })", $true))[0]
+        # The first project, not its heading.
+        if (-not $selected) { $selected = $projectList.Nodes | ForEach-Object { if ($_.Nodes.Count) { $_.Nodes[0] } else { $_ } } | Select-Object -First 1 }
+        $projectList.SelectedNode = $selected
+        if ($projectList.Nodes.Count -and $selected -and $selected.Parent -and $selected.Parent.Index -eq 0 -and $selected.Index -lt 8) { $projectList.TopNode = $projectList.Nodes[0] }
+    } finally { $projectList.EndUpdate(); $script:filling = $false }
+}
+# The chosen project, or nothing when a heading is chosen.
+function Get-Project { if ($projectList.SelectedNode) { $projectList.SelectedNode.Tag } }
 function Update-Branches($branch) {
     $branchList.Items.Clear()
-    foreach ($i in $script:items | Where-Object { $_.Kind -eq 'branch' -and $_.Project -eq $projectList.SelectedItem }) {
+    foreach ($i in $script:items | Where-Object { $_.Kind -eq 'branch' -and $_.Project -eq (Get-Project) }) {
         [void]$branchList.Items.Add($i.Value)
     }
     if ($branch -and $branchList.Items.Contains($branch)) { $branchList.SelectedItem = $branch }
@@ -394,7 +453,7 @@ function Open-Branch {
     if (-not $open.Enabled) { return }
     $code = Get-CodePath
     if (-not $code) { Show-Message 'VS Code が見つかりません。「セットアップ確認」を開いてください。' 'Error'; return }
-    $project = $projectList.SelectedItem; $branch = $branchList.SelectedItem
+    $project = (Get-Project); $branch = $branchList.SelectedItem
     $uri = Get-FolderUri $project $branch
     Start-Process $code -ArgumentList '--folder-uri', $uri
     Start-Approval $project
@@ -434,7 +493,7 @@ function Show-Approvals {
     if (-not $script:approvals) { $approvalTimer.Stop() }
 }
 function Set-Auto {
-    $p = $projectList.SelectedItem; $mode = if ($auto.Checked) { 'on' } else { 'off' }
+    $p = (Get-Project); $mode = if ($auto.Checked) { 'on' } else { 'off' }
     $text = "$p で、AI がコマンドの実行などの前に確認する回数を減らします。`n`n" +
         "危険かどうかは、別の AI が判断します。見落としもあり、確認なしで push や削除が行われることもあります。`n" +
         "対象は Claude Code と GitHub Copilot です。この PC だけの設定で、ほかの人やプロジェクトには影響しません。`n`nオンにしますか？"
@@ -548,7 +607,7 @@ function Get-CheckedRules($service, $repository, $project) {
 }
 # The button of the common rules: opens the waiting branch, or adds or updates the rules.
 function Set-Rules {
-    $p = $projectList.SelectedItem; $service = Get-Service $p; $state = Get-RulesState $p
+    $p = (Get-Project); $service = Get-Service $p; $state = Get-RulesState $p
     if ($state.Branch) { $branchList.SelectedItem = $state.Branch; Open-Branch; return }
     if ($state.Kind -eq 'used') {
         if (-not $state.Repository) { Show-Message "取り込み元が、この PC で使う $service にありません。`n$($state.Source)" 'Warning'; return }
@@ -568,13 +627,13 @@ function Set-Rules {
     }
     $commit = Get-CheckedRules $service $repository $p
     if ($commit -eq 'same') {
-        $script:outdated = @($script:outdated | Where-Object { $_ -ne $p }); Update-Buttons
+        $script:outdated = @($script:outdated | Where-Object { $_ -ne $p }); Update-List $p
         Show-Message '共通ルールは最新です。'; return
     }
     if ($commit) { Complete-Rules $p (Invoke-Action @('update-rules', $p, $service.ToLower(), $repository, $commit)) $what }
 }
 function Stop-Rules {
-    $p = $projectList.SelectedItem
+    $p = (Get-Project)
     $text = "$p で、共通ルールを使うのをやめます。`n`n外すためのブランチ stop-common-rules を作ります。main に取り込むまでは、今のままです。`n共通ルールのリポジトリは変わりません。`n`nよいですか？"
     if (Confirm-Action $text) { Complete-Rules $p (Invoke-Action @('stop-rules', $p)) '外した' }
 }
@@ -590,7 +649,7 @@ function Show-RulesNews {
     $script:outdated = @(Get-Values (Invoke-Backend @('rules-news') -Quiet) 'outdated')
     foreach ($p in $script:outdated) { $log.AppendText("$p の共通ルールに、新しい版があります。`r`n") }
     # The search also learned what is new in main.
-    Update-List $projectList.SelectedItem $branchList.SelectedItem
+    Update-List (Get-Project) $branchList.SelectedItem
 }
 function New-Project($service) {
     $result = Invoke-Action @('owners', $service.ToLower())
@@ -659,7 +718,7 @@ function Confirm-Delete($name, $check, $summary, [switch]$AlwaysType) {
     $true
 }
 function Remove-Branch {
-    $p = $projectList.SelectedItem; $b = $branchList.SelectedItem
+    $p = (Get-Project); $b = $branchList.SelectedItem
     $check = Invoke-Action @('check-branch', $p, $b)
     $current = Get-Value $check 'current'
     $what = "$p のブランチ $b と作業フォルダを、PC から削除します。"
@@ -669,7 +728,7 @@ function Remove-Branch {
     }
 }
 function Remove-Project {
-    $p = $projectList.SelectedItem
+    $p = (Get-Project)
     $check = Invoke-Action @('check-project', $p)
     if ($check -and (Confirm-Delete $p $check "$p のフォルダ、全ブランチ、コンテナを、PC から削除します。`n.env など git の対象外のファイルも消えます。`n$(Get-Service $p) のリポジトリは残ります。" -AlwaysType)) {
         [void](Invoke-Action @('delete-project', $p)); Update-List
@@ -677,7 +736,7 @@ function Remove-Project {
 }
 # Pulls main and recreates the container with the latest settings.
 function Update-Project {
-    $p = $projectList.SelectedItem; $b = $branchList.SelectedItem
+    $p = (Get-Project); $b = $branchList.SelectedItem
     $text = "$p の開発環境を最新にします。`n`n・$(Get-Service $p) の main を取り込みます`n・コンテナを作り直します`n`n" +
         "先に、$p を開いている VS Code をすべて閉じてください。動作中の Claude Code やターミナルは終了します。`n`n" +
         "ファイル、ブランチ、ログイン、コンテナ内の Docker のデータは残ります。コンテナに手作業で追加したツールは消えます。`n`n更新しますか？"
@@ -690,17 +749,17 @@ function Update-Project {
 # On GitHub, goes through the login page, because a private repository shows only "404" to a browser
 # that is not logged in. GitLab asks for the login by itself.
 function Open-Web {
-    $url = ($script:items | Where-Object { $_.Kind -eq 'project' -and $_.Project -eq $projectList.SelectedItem }).Value
+    $url = ($script:items | Where-Object { $_.Kind -eq 'project' -and $_.Project -eq (Get-Project) }).Value
     if ($url -like 'https://github.com/*') {
         Start-Process ('https://github.com/login?return_to=' + [Uri]::EscapeDataString(([Uri]$url).AbsolutePath))
-    } elseif ((Get-Service $projectList.SelectedItem) -eq 'GitLab') { Start-Process $url }
+    } elseif ((Get-Service (Get-Project)) -eq 'GitLab') { Start-Process $url }
     else { Show-Message "GitHub や、この PC に設定した GitLab のプロジェクトではありません。" 'Warning' }
 }
 function New-DesktopShortcut {
     $link = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path ([Environment]::GetFolderPath('Desktop')) "$appTitle.lnk"))
     if ($embeddedFiles.Count) { $link.TargetPath = $env:TT_LAUNCHER } else {
-        $link.TargetPath = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
-        $link.Arguments = "-NoProfile -STA -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$scriptDir\open-project.ps1`""
+        $link.TargetPath = "$env:SystemRoot\System32\conhost.exe"
+        $link.Arguments = "powershell.exe -NoProfile -STA -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$scriptDir\open-project.ps1`""
     }
     if ($Distro) { $link.Arguments += " -Distro $Distro" }
     $link.WindowStyle = 7
@@ -998,9 +1057,11 @@ function Show-Setup {
     if (Get-Distro) { Update-List }
 }
 
-$projectList.Add_SelectedIndexChanged({ Update-Branches })
+$projectList.Add_AfterSelect({ if (-not $script:filling) { Update-Branches } })
+$projectList.Add_AfterCollapse({ $script:closed += $_.Node.Name })
+$projectList.Add_AfterExpand({ $name = $_.Node.Name; $script:closed = @($script:closed | Where-Object { $_ -ne $name }) })
 $branchList.FormattingEnabled = $true
-$branchList.Add_Format({ if ("$($projectList.SelectedItem)/$($_.ListItem)" -in $script:merged) { $_.Value = "$($_.ListItem)（マージ済み）" } })
+$branchList.Add_Format({ if ("$(Get-Project)/$($_.ListItem)" -in $script:merged) { $_.Value = "$($_.ListItem)（マージ済み）" } })
 $branchList.Add_SelectedIndexChanged({ Update-Buttons })
 $branchList.Add_DoubleClick({ Open-Branch })
 $open.Add_Click({ Open-Branch })
@@ -1013,8 +1074,8 @@ $addMenu.Items.Add('GitLab から選ぶ（すでにあるプロジェクト）..
 $addMenu.Items.Add('GitLab に新しく作る...').Add_Click({ New-Project 'GitLab' })
 $addProject.Add_Click({ $addMenu.Show($addProject, 0, $addProject.Height) })
 $addBranch.Add_Click({
-    $v = Show-InputDialog 'ブランチを追加' "$($projectList.SelectedItem) の最新の main から作ります。" 'ブランチ名（例: zabbix-notify、feat/notify）'
-    if ($v -and (Test-Name $v[0] -Branch)) { Add-Branch $projectList.SelectedItem $v[0] }
+    $v = Show-InputDialog 'ブランチを追加' "$(Get-Project) の最新の main から作ります。" 'ブランチ名（例: zabbix-notify、feat/notify）'
+    if ($v -and (Test-Name $v[0] -Branch)) { Add-Branch (Get-Project) $v[0] }
 })
 $deleteBranch.Add_Click({ Remove-Branch })
 $deleteProject.Add_Click({ Remove-Project })
