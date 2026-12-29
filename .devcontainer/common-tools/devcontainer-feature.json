@@ -1,0 +1,6 @@
+{
+  "id": "common-tools",
+  "version": "1.0.0",
+  "name": "Software of the common rules",
+  "dependsOn": {}
+}

@@ -9,7 +9,9 @@
     "ghcr.io/devcontainers/features/docker-in-docker:4.1.4": {
       "version": "29.10.2",
       "moby": false
-    }
+    },
+    // Software of the common rules. The launcher writes the list.
+    "./common-tools": {}
   },
   // Named volumes keep logins across container rebuilds. The names are fixed,
   // so projects based on tt-starter share them on the same machine.

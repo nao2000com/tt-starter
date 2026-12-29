@@ -88,12 +88,8 @@ USER vscode
 RUN curl -fsSL https://claude.ai/install.sh | bash -s -- "${CLAUDE_CODE_VERSION}"
 USER root
 
-# Python of Ubuntu, which gets its security updates. Packages go into a virtual environment
-# (python -m venv .venv) because Ubuntu does not allow pip to change the system.
-RUN apt-get update \
- && apt-get install -y --no-install-recommends python3 python3-venv python3-pip python-is-python3 \
- && rm -rf /var/lib/apt/lists/*
-# Packages such as requests do not use the system certificates by themselves
+# Python packages such as requests do not use the system certificates by themselves. Python
+# comes from the common rules, like all software that not every team needs.
 ENV REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt
 
 # Menu for VS Code, installed through devcontainer.json. The launcher builds this file

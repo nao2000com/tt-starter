@@ -3,6 +3,7 @@
 //   inspect <cache> <commit> [<project>]             for the launcher: checks one commit
 //   issue <cache> <commit>                           prints the text that tells the administrators
 //   import <cache> <commit> <url> <project> <folder> puts a checked commit into a work folder
+//   place-tools <folder>                             writes the software of the imported rules again
 //   remove <folder>                                  takes the rules out of a work folder
 //   status <project>                                 tells what main uses
 // <cache> has the bare repository repo.git and one result for each checked commit.
@@ -14,14 +15,16 @@ const os = require('node:os');
 const path = require('node:path');
 const { check, limits, looksSecret } = require('./check');
 const { review, LoginNeeded } = require('./review');
+const { resolveTools, toolFiles } = require('./tools');
 
 const copy = 'shared/common-rules';
 const policy = 'prompts/manifest/code_content/policies/common-rules.md';
 const generated = '.claude/rules/common-rules.md';
+const toolsFolder = '.devcontainer/common-tools';
 
 const sha256 = (data) => crypto.createHash('sha256').update(data).digest('hex');
 // A result counts only for the checker that produced it.
-const checker = sha256(['check.js', 'review.js', 'rules.js'].map((name) => sha256(fs.readFileSync(path.join(__dirname, name)))).join());
+const checker = sha256(['check.js', 'review.js', 'rules.js', 'tools.js'].map((name) => sha256(fs.readFileSync(path.join(__dirname, name)))).join());
 const git = (repository, ...args) => execFileSync('git', ['-C', repository, ...args], { maxBuffer: 1 << 28, stdio: ['ignore', 'pipe', 'ignore'] });
 
 // Reads git objects without a checkout, so that links and file modes are seen as they are.
@@ -52,10 +55,17 @@ const contentHash = (entries) => sha256(entries.map(({ name, data }) => `${name}
 
 // The mechanical check comes first; the AI sees only what passed it.
 async function examine(entries) {
-  const { title, findings, files } = check(entries);
+  const { title, findings, tools, files } = check(entries);
   const result = { title, files, hash: contentHash(entries), checkedAt: new Date().toISOString() };
   if (findings.length) {
     return { ...result, ai: '', summary: '', findings, verdict: findings.some((finding) => finding.level === 'danger') ? 'danger' : 'format' };
+  }
+  if (tools) {
+    const { problems, ...resolved } = await resolveTools(tools);
+    if (problems.length) {
+      return { ...result, ai: '', summary: '', verdict: 'format', findings: problems.map((reason) => ({ level: 'format', file: 'tools.json', line: 0, reason })) };
+    }
+    Object.assign(result, resolved);
   }
   const { verdict, findings: found, summary, ai } = await review(entries.map(({ name, data }) => ({ name, text: data.toString('utf8') })));
   // An answer must not carry a secret value into an issue.
@@ -116,6 +126,7 @@ async function inspect(cache, commit, project) {
   for (const finding of record.findings) print('finding', `${place(finding)}: ${finding.reason}`);
   if (record.verdict !== 'ok') return;
   for (const file of record.files) print('file', file);
+  for (const tool of record.shown ?? []) print('tool', tool);
   const current = project && currentRules(project);
   if (current) {
     print('changed', current.hash === record.hash ? 'no' : 'yes');
@@ -194,14 +205,26 @@ function importRules(cache, commit, url, folder) {
   if (!fs.existsSync(path.join(folder, 'prompts/manifest/code_content'))) throw new Error('このプロジェクトには、AI のルールを置く場所がありません。');
   fs.rmSync(target, { recursive: true, force: true });
   writeEntries(target, entries);
-  const { hash, ai, checkedAt } = record;
-  fs.writeFileSync(path.join(target, '.source.json'), `${JSON.stringify({ url, commit, hash, checkedBy: ai, checkedAt }, null, 2)}\n`);
+  const { hash, ai, checkedAt, tools } = record;
+  fs.writeFileSync(path.join(target, '.source.json'), `${JSON.stringify({ url, commit, hash, checkedBy: ai, checkedAt, tools }, null, 2)}\n`);
+  placeTools(folder);
   fs.mkdirSync(path.dirname(rule), { recursive: true });
   fs.writeFileSync(rule, policyText(record.title, entries.find((entry) => entry.name === 'index.md').data.toString('utf8'), record.files));
 }
 
+// Writes the list of software where the development environment reads it. An older environment
+// has no place for it, and gets the list when it is updated.
+function placeTools(folder) {
+  const target = insideOf(folder, toolsFolder);
+  if (!fs.existsSync(target)) return;
+  let tools;
+  try { ({ tools } = JSON.parse(fs.readFileSync(path.join(folder, copy, '.source.json'), 'utf8'))); } catch { /* no common rules */ }
+  for (const [name, text] of Object.entries(toolFiles(tools))) fs.writeFileSync(insideOf(folder, `${toolsFolder}/${name}`), text);
+}
+
 function removeRules(folder) {
   for (const name of [copy, policy, generated]) fs.rmSync(insideOf(folder, name), { recursive: true, force: true });
+  placeTools(folder);
 }
 
 function status(project) {
@@ -215,12 +238,13 @@ async function checkForAuthor(root) {
   const result = await examine(readFolder(root));
   console.log(`結果: ${words[result.verdict]}${result.ai ? `（AI: ${result.ai}）` : '（機械の検査。直してから、もう一度検査すると AI も調べます）'}`);
   if (result.summary) console.log(`内容: ${result.summary}`);
+  if (result.shown?.length) console.log(`ソフト: ${result.shown.join('、')}`);
   for (const finding of result.findings) console.log(`- ${place(finding)}: ${finding.reason}`);
   if (result.verdict !== 'ok') process.exitCode = 1;
 }
 
 const commands = {
-  check: checkForAuthor, inspect, status, remove: removeRules,
+  check: checkForAuthor, inspect, status, remove: removeRules, 'place-tools': placeTools,
   issue: (cache, commit) => console.log(JSON.stringify(issue(cache, commit))),
   import: importRules,
   hash: (repository, commit) => console.log(contentHash(readCommit(repository, commit, 'rules'))),

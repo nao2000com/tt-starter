@@ -2,7 +2,7 @@
 
 [Tokotachi（tt）](https://github.com/axsh/tokotachi) と Claude Code / GitHub Copilot を、Windows の画面操作だけで、全員が同じ環境で使えるようにするものです。
 
-- 開発環境（git、Go、Node.js、Python、GitHub CLI、GitLab CLI、Claude Code、GitHub Copilot CLI、tt、Docker）は、コンテナにまとめてあります。
+- 開発環境（git、Go、Node.js、GitHub CLI、GitLab CLI、Claude Code、GitHub Copilot CLI、tt、Docker）は、コンテナにまとめてあります。Python、Terraform など、チームで変わるソフトは [共通ルール](#共通ルール任意) で足せます。
 - Tokotachi のファイルは入っていません。プロジェクトを作るときに、`tt` が公開元から最新のものを取得します。
 - プロジェクトの保存先は、GitHub と、社内などに立てた GitLab から選べます。
 - 作った背景と、できることの紹介: [スライド（15 枚）](https://github.com/nao2000com/tt-starter/blob/main/docs/introduction.md)
@@ -53,7 +53,7 @@
 
 ### 共通ルール（任意）
 
-「基盤は Azure」「秘密の値は Key Vault」のような組織の決まりを 1 か所にまとめ、各プロジェクトの AI に守らせることができます。AI は目次を毎回読み、詳しい文書は、関係する作業のときだけ読みます。
+「基盤は Azure」「秘密の値は Key Vault」のような組織の決まりを 1 か所にまとめ、各プロジェクトの AI に守らせることができます。AI は目次を毎回読み、詳しい文書は、関係する作業のときだけ読みます。開発コンテナに入れるソフト（Python、Terraform など）も、名前と版の一覧でそろえられます。
 
 **ルールを用意する人**
 
@@ -66,13 +66,15 @@
 - 新しく作るときは、同じ画面で共通ルールのリポジトリを選びます。読む権限があり、同じサービス（GitHub か GitLab）にあるものだけが出ます。
 - ランチャーでは、プロジェクトが使っている共通ルールごとにまとまって出ます。作成済みのプロジェクトにも **適用する...** で加えられ、**外す...** でやめられます。
 - 新しい版があると **更新する...** が出ます。調べるのは起動時と **再読み込み** のときで、自動では入れません。
-- どの変更も専用のブランチに入ります。`main` への取り込みを依頼し、取り込まれると反映されます。
+- どの変更も専用のブランチに入ります。`main` への取り込みを依頼し、取り込まれると反映されます。ソフトは、そのあとで **開発環境を更新** を押すと入ります。
+- ソフトの一覧がある共通ルールを使うには、ランチャーの 0.20.0 以降が必要です。古いランチャーでは検査で止まります。先に全員のランチャーを新しくしてください。
 
 **取り込む前の検査**
 
 - 取り込む前に、決まった項目の検査と、AI による検査をして、最後に人が内容を確かめます。検査した版だけを取り込めます。
 - **ルールの文章は、検査のために AI に送られます。** 使う AI は、ログイン中の Claude Code です。ログインしていなければ、GitHub Copilot を使います。
 - 問題が見つかると取り込まず、共通ルールのリポジトリに、あなたの名前で課題（Issue）を作って管理者に知らせます。作れないときは、送る文章を表示します。
+- ソフトは、Ubuntu の公式パッケージと Dev Containers の公式の追加機能だけを使えます。名前と版があるかは調べますが、ソフトの中身が安全かどうかまでは調べません。
 - 検査には見落としもあり、AI がルールに従わないこともあります。破ると困るものは、CI/CD やクラウドの設定でも止めてください。
 
 ## 作業の進め方
@@ -104,7 +106,8 @@ VS Code の左の **Tokotachi メニュー**（チェックリストのアイコ
 - ランチャーは `tools/windows/open-project.ps1` と `manage-projects.sh` を直し、`tools/windows/build-launcher.sh` で 1 ファイルに作り直します。Dockerfile を変えたときも作り直してください。配るときは、先に `tools/windows/version.txt` の版を上げます。上げないと、お知らせが出ません。
 - Tokotachi メニューは、VS Code の拡張機能です。項目と文面は [.devcontainer/tokotachi-menu/menu.json](.devcontainer/tokotachi-menu/menu.json) で直します。コンテナを作るときに組み込むので、直したら **開発環境を更新** を押します。
 - 共通ルールの検査は `tools/common-rules/`、ひな形は `templates/common-rules/` にあります。検査もランチャーに組み込むので、直したら作り直してください。
-- tt-starter の変更は、作成済みのプロジェクトには自動で届きません。
+- チームで変わるもの（ルール、ソフト）は、tt-starter ではなく共通ルールに書きます。
+- tt-starter の変更は、作成済みのプロジェクトには自動で届きません。**開発環境を更新** を押したときに、取り込むかを聞きます。届くのは `.devcontainer/`、`.gitignore`、`.gitattributes`、`.github/copilot-instructions.md`、`.claude/settings.json` と、共通ルールを書くプロジェクトの `tools/common-rules/`、`COMMON-RULES.md` などです。処理は `tools/windows/update-environment.js` にあります。
 - 使う WSL は `-Distro <名前>` で、ひな形のリポジトリは WSL の環境変数 `TT_TEMPLATE` で変えられます。
 
 ## ライセンス

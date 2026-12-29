@@ -10,3 +10,4 @@
 | --- | --- |
 | クラウドの構成を作る、変える | `docs/infra.md` |
 | CI/CD を作る、変える | `docs/cicd.md` |
+| Python を使う | `docs/python.md` |

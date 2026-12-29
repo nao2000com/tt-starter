@@ -1,5 +1,7 @@
 // Checks the form of shared rules and looks for things that do not belong in them.
 // Works on the content of git objects, so nothing from the repository is ever run.
+const { parseTools } = require('./tools');
+
 const limits = { files: 100, total: 200 * 1024, file: 64 * 1024, index: 8 * 1024 };
 const format = 1;
 
@@ -51,8 +53,8 @@ function check(entries) {
     if (parts.slice(0, -1).some((part) => part.startsWith('.')) || instructionFiles.test(parts.at(-1))) {
       add('format', name, 0, 'AI の道具が自動で読む名前や、「.」で始まるフォルダーは使えません。名前を変えてください。');
     }
-    const place = ['tt-rules.json', 'index.md'].includes(name) || (name.startsWith('docs/') && name.endsWith('.md')) || name.startsWith('examples/');
-    if (!place) add('format', name, 0, '置けるのは、tt-rules.json、index.md、docs/ の .md、examples/ の見本だけです。');
+    const place = ['tt-rules.json', 'index.md', 'tools.json'].includes(name) || (name.startsWith('docs/') && name.endsWith('.md')) || name.startsWith('examples/');
+    if (!place) add('format', name, 0, '置けるのは、tt-rules.json、index.md、tools.json、docs/ の .md、examples/ の見本だけです。');
     else if (!textFiles.test(name)) add('format', name, 0, 'この種類のファイルは置けません。');
     const limit = name === 'index.md' ? limits.index : limits.file;
     if (size > limit) add('format', name, 0, `大きすぎます（${Math.ceil(size / 1024)} KB。上限は ${limit / 1024} KB）。`);
@@ -82,6 +84,12 @@ function check(entries) {
       else title = mark.name;
     } catch { add('format', 'tt-rules.json', 0, 'JSON として読めません。'); }
   }
+  let tools;
+  if (texts.has('tools.json')) {
+    const parsed = parseTools(texts.get('tools.json'));
+    for (const problem of parsed.problems) add('format', 'tools.json', 0, problem);
+    ({ tools } = parsed);
+  }
   if (!texts.get('index.md')?.trim()) add('format', 'index.md', 0, '目次がないか、空です。');
 
   // A document that the index does not lead to would never be read.
@@ -102,7 +110,7 @@ function check(entries) {
   for (const name of names) {
     if (/^(?:docs|examples)\//.test(name) && !mentioned.has(name)) add('format', name, 0, '目次からたどれません。index.md か、そこから参照する文書に、いつ読むかを書いてください。');
   }
-  return { title, findings, files: [...names].sort() };
+  return { title, findings, tools, files: [...names].sort() };
 }
 
 module.exports = { check, limits, looksSecret };

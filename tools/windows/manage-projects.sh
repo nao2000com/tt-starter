@@ -521,6 +521,27 @@ remove_rules() {
     [ ! -e .claude/rules/common-rules.md ]'
 }
 
+# Fetches tt-starter with its history, and compares a project with it.
+fetch_template() {
+  template_cache="${XDG_CACHE_HOME:-$HOME/.cache}/tt-starter/template"
+  mkdir -p "$template_cache"
+  tools -v "$template_cache:/template" "$image" bash -euc '
+    [ -d /template/repo.git ] || git init -q --bare /template/repo.git
+    timeout 120 git -C /template/repo.git fetch -q --no-tags "$1" +HEAD:refs/heads/main' _ "https://github.com/$template.git" 2>/dev/null
+}
+environment() {
+  with_checker -v "$template_cache:/template:ro" -v "$here/update-environment.js:/update-environment.js:ro" \
+    -v "$dir:/workspaces/$project" -w "/workspaces/$project" "$image" "$@"
+}
+# "replace" takes the files of tt-starter where the project and tt-starter changed the same place.
+merge_environment() {
+  environment bash -euc '
+    cd "$1"; node /update-environment.js merge /template/repo.git . "$2"
+    node /checker/rules.js place-tools .
+    # The guide for the AI that writes common rules can be new.
+    if [ -f rules/tt-rules.json ]; then tt prompt update --target claude </dev/null >/dev/null 2>&1; fi' _ "$2" "$1"
+}
+
 # Runs inside the tools container. Prints the projects whose rules differ from the latest ones.
 find_outdated_rules() {
   local root url state commit
@@ -802,6 +823,32 @@ case "$command" in
     in_project timeout 30 git fetch -q origin main 2>/dev/null || true
     echo "マージ済みのブランチを片付けました: $project / $branch"
     ;;
+  check-environment)
+    # Tells whether tt-starter has a newer development environment, without changing anything.
+    check_names; check_project; prepare_image; require_login "$(project_service)"; rules_cache=
+    echo "開発環境の新しい版を調べています..."
+    fetched=yes; in_project timeout 60 git fetch -q origin main || fetched=no
+    for tree in "$dir"/work/update-environment-*/; do
+      # A branch that is already in main does not wait for anything.
+      if [ -e "$tree/.git" ] && ! git -C "$dir" show origin/main:.devcontainer/.tt-starter 2>/dev/null | cmp -s - "$tree/.devcontainer/.tt-starter"; then
+        tree="${tree%/}"; echo "pending=${tree##*/}"; exit 0
+      fi
+    done
+    if [ "$fetched" = no ] || ! fetch_template; then echo "開発環境の新しい版は、調べられませんでした。"; exit 0; fi
+    environment node /update-environment.js state /template/repo.git . || echo "開発環境の新しい版は、調べられませんでした。"
+    ;;
+  update-environment)
+    # Arguments: project and, to give up own changes that cannot be combined, "replace".
+    # Changes only a new branch, like update-rules.
+    mode="$branch"; branch=; check_names; check_project; prepare_image; rules_cache=
+    [[ "$mode" =~ ^(replace)?$ ]] || fail "不明な指定です: $mode"
+    require_login "$(project_service)"; find_email "$(project_service)"
+    fetch_template || fail "tt-starter を取得できませんでした。"
+    pull_main; place_certificates
+    version="$(tools -v "$template_cache:/template:ro" "$image" git -C /template/repo.git rev-parse main)"
+    rules_branch "update-environment-${version:0:8}" "Update the development environment to tt-starter ${version:0:12}" merge_environment "$mode"
+    echo "開発環境を新しくしたブランチを作りました: $branch"
+    ;;
   update-project)
     # Pulls main, then removes the container so that VS Code creates a new one.
     # Nothing is removed when the pull fails. Files and volumes are kept.
@@ -941,6 +988,9 @@ case "$command" in
     pull_main; place_certificates
     rules_branch "update-common-rules-${rules_commit:0:8}" "Update the common rules to ${rules_commit:0:12}" import_rules
     echo "共通ルールを入れたブランチを作りました: $branch"
+    # An older environment does not read the list of software.
+    if grep -q '^  "tools": {' "$dir/work/$branch/shared/common-rules/.source.json" &&
+      ! grep -q '"./common-tools"' "$dir/.devcontainer/devcontainer.json"; then echo "environment=old"; fi
     ;;
   stop-rules)
     check_names; check_project; prepare_image; rules_cache=

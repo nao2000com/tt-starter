@@ -602,6 +602,8 @@ function Get-CheckedRules($service, $repository, $project) {
         $text += "`n`n【注意】このリポジトリの main は保護されていません。変更できる人なら、だれでも確認なしでルールを変えられます。管理者に保護を頼んでください。"
     }
     if ((Get-Value $result 'modified') -eq 'yes') { $text += "`n`n【注意】このプロジェクトの中で、共通ルールが直接直されています。取り込むと、その変更は消えます。" }
+    $software = @(Get-Values $result 'tool')
+    if ($software) { $text += "`n`n開発環境に入るソフト: " + ($software -join '、') }
     $text += if (Get-Value $result 'changed') { "`n`n今との違い（- は消える行、+ は加わる行）:" } else { "`n`n取り込む内容:" }
     if (Show-TextDialog '共通ルールの確認' $text ((Get-Values $result 'text') -join "`n") '取り込む') { $commit }
 }
@@ -642,6 +644,9 @@ function Complete-Rules($project, $result, $what) {
     if (-not $result) { Update-List $project; return }
     $branch = Get-Value $result 'branch'
     Update-List $project $branch
+    if ((Get-Value $result 'environment') -eq 'old') {
+        Show-Message "このプロジェクトの開発環境は、共通ルールのソフトにまだ対応していません。ルールは使えますが、ソフトは入りません。`n`n今回のブランチを main に入れたあとで「開発環境を更新」を押すと、対応させるかを聞きます。" 'Warning'
+    }
     if (Confirm-Action ("共通ルールを${what}ブランチを作りました。`n`nブランチ: $branch`n`nVS Code の Tokotachi メニューで「main への取り込みを依頼する」を選び、main に入ると反映されます。`n`n今、VS Code で開きますか？")) { Open-Branch }
 }
 # Finds the projects whose rules have a newer version. It never updates by itself.
@@ -734,6 +739,25 @@ function Remove-Project {
         [void](Invoke-Action @('delete-project', $p)); Update-List
     }
 }
+# Asks whether to bring the environment of the project up to date with tt-starter. Returns true
+# when that was chosen: the change is in a branch then, so there is nothing to recreate yet.
+function Update-Environment($p, $check) {
+    $conflicts = @(Get-Values $check 'conflict'); $arguments = @()
+    $text = "$p の開発環境の定義に、新しい版があります。取り込みますか？`n`n取り込む内容は、新しいブランチに入ります。main に入れたあとで、もう一度「開発環境を更新」を押すと反映されます。`nこのプロジェクトで独自に直したところは残します。"
+    if ($conflicts) {
+        $arguments = @('replace')
+        $text += "`n`n【注意】次のファイルは、独自の変更と新しい版が同じ場所を直しています。tt-starter の内容に置き換えるため、独自の変更は消えます。main に入れる前に、ブランチで確かめてください。`n・" + ($conflicts -join "`n・")
+    }
+    if (Get-Value $check 'leaving') { $text += "`n`n【注意】新しい版には Python が入っていません。Python を使うときは、先に Python を書いた共通ルールを適用してください。" }
+    $text += "`n`n「いいえ」を押すと、取り込まずに、今の main で開発環境を作り直します。"
+    if (-not (Confirm-Action $text)) { return $false }
+    $result = Invoke-Action (@('update-environment', $p) + $arguments)
+    if (-not $result) { Update-List $p; return $true }
+    $branch = Get-Value $result 'branch'
+    Update-List $p $branch
+    if (Confirm-Action "開発環境を新しくするブランチを作りました。`n`nブランチ: $branch`n`nVS Code の Tokotachi メニューで「main への取り込みを依頼する」を選び、main に入れてください。そのあとで、もう一度「開発環境を更新」を押すと反映されます。`n`n今、VS Code で開きますか？") { Open-Branch }
+    $true
+}
 # Pulls main and recreates the container with the latest settings.
 function Update-Project {
     $p = (Get-Project); $b = $branchList.SelectedItem
@@ -741,6 +765,10 @@ function Update-Project {
         "先に、$p を開いている VS Code をすべて閉じてください。動作中の Claude Code やターミナルは終了します。`n`n" +
         "ファイル、ブランチ、ログイン、コンテナ内の Docker のデータは残ります。コンテナに手作業で追加したツールは消えます。`n`n更新しますか？"
     if (-not (Confirm-Action $text)) { return }
+    $check = Invoke-Action @('check-environment', $p)
+    if (-not $check) { return }
+    if ((Get-Value $check 'environment') -eq 'old' -and (Update-Environment $p $check)) { return }
+    if (Get-Value $check 'pending') { $log.AppendText("開発環境の新しい版は、ブランチ $(Get-Value $check 'pending') にあります。main に入れてから、もう一度更新してください。`r`n") }
     if (-not (Invoke-Action @('update-project', $p))) { return }
     Update-List $p $b
     if ((Get-RulesState $p).Kind -eq 'used') { Show-RulesNews }

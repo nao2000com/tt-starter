@@ -10,7 +10,7 @@ go version
 gh --version | head -n 1
 glab --version
 echo "node $(node --version)"
-python --version
+if command -v python >/dev/null; then python --version; fi
 echo "claude $(claude --version)"
 tt version
 # The Docker daemon starts in the background together with the container.

@@ -3,7 +3,7 @@
   "displayName": "Tokotachi メニュー",
   "description": "やることを選ぶと、AI への頼み方を組み立てて入力欄に入れます。",
   "publisher": "tt-starter",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "license": "MIT",
   "engines": { "vscode": "^1.100.0" },
   "main": "./extension.js",

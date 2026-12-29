@@ -540,6 +540,27 @@ remove_rules() {
     [ ! -e .claude/rules/common-rules.md ]'
 }
 
+# Fetches tt-starter with its history, and compares a project with it.
+fetch_template() {
+  template_cache="${XDG_CACHE_HOME:-$HOME/.cache}/tt-starter/template"
+  mkdir -p "$template_cache"
+  tools -v "$template_cache:/template" "$image" bash -euc '
+    [ -d /template/repo.git ] || git init -q --bare /template/repo.git
+    timeout 120 git -C /template/repo.git fetch -q --no-tags "$1" +HEAD:refs/heads/main' _ "https://github.com/$template.git" 2>/dev/null
+}
+environment() {
+  with_checker -v "$template_cache:/template:ro" -v "$here/update-environment.js:/update-environment.js:ro" \
+    -v "$dir:/workspaces/$project" -w "/workspaces/$project" "$image" "$@"
+}
+# "replace" takes the files of tt-starter where the project and tt-starter changed the same place.
+merge_environment() {
+  environment bash -euc '
+    cd "$1"; node /update-environment.js merge /template/repo.git . "$2"
+    node /checker/rules.js place-tools .
+    # The guide for the AI that writes common rules can be new.
+    if [ -f rules/tt-rules.json ]; then tt prompt update --target claude </dev/null >/dev/null 2>&1; fi' _ "$2" "$1"
+}
+
 # Runs inside the tools container. Prints the projects whose rules differ from the latest ones.
 find_outdated_rules() {
   local root url state commit
@@ -821,6 +842,32 @@ case "$command" in
     in_project timeout 30 git fetch -q origin main 2>/dev/null || true
     echo "マージ済みのブランチを片付けました: $project / $branch"
     ;;
+  check-environment)
+    # Tells whether tt-starter has a newer development environment, without changing anything.
+    check_names; check_project; prepare_image; require_login "$(project_service)"; rules_cache=
+    echo "開発環境の新しい版を調べています..."
+    fetched=yes; in_project timeout 60 git fetch -q origin main || fetched=no
+    for tree in "$dir"/work/update-environment-*/; do
+      # A branch that is already in main does not wait for anything.
+      if [ -e "$tree/.git" ] && ! git -C "$dir" show origin/main:.devcontainer/.tt-starter 2>/dev/null | cmp -s - "$tree/.devcontainer/.tt-starter"; then
+        tree="${tree%/}"; echo "pending=${tree##*/}"; exit 0
+      fi
+    done
+    if [ "$fetched" = no ] || ! fetch_template; then echo "開発環境の新しい版は、調べられませんでした。"; exit 0; fi
+    environment node /update-environment.js state /template/repo.git . || echo "開発環境の新しい版は、調べられませんでした。"
+    ;;
+  update-environment)
+    # Arguments: project and, to give up own changes that cannot be combined, "replace".
+    # Changes only a new branch, like update-rules.
+    mode="$branch"; branch=; check_names; check_project; prepare_image; rules_cache=
+    [[ "$mode" =~ ^(replace)?$ ]] || fail "不明な指定です: $mode"
+    require_login "$(project_service)"; find_email "$(project_service)"
+    fetch_template || fail "tt-starter を取得できませんでした。"
+    pull_main; place_certificates
+    version="$(tools -v "$template_cache:/template:ro" "$image" git -C /template/repo.git rev-parse main)"
+    rules_branch "update-environment-${version:0:8}" "Update the development environment to tt-starter ${version:0:12}" merge_environment "$mode"
+    echo "開発環境を新しくしたブランチを作りました: $branch"
+    ;;
   update-project)
     # Pulls main, then removes the container so that VS Code creates a new one.
     # Nothing is removed when the pull fails. Files and volumes are kept.
@@ -960,6 +1007,9 @@ case "$command" in
     pull_main; place_certificates
     rules_branch "update-common-rules-${rules_commit:0:8}" "Update the common rules to ${rules_commit:0:12}" import_rules
     echo "共通ルールを入れたブランチを作りました: $branch"
+    # An older environment does not read the list of software.
+    if grep -q '^  "tools": {' "$dir/work/$branch/shared/common-rules/.source.json" &&
+      ! grep -q '"./common-tools"' "$dir/.devcontainer/devcontainer.json"; then echo "environment=old"; fi
     ;;
   stop-rules)
     check_names; check_project; prepare_image; rules_cache=
@@ -1075,12 +1125,8 @@ USER vscode
 RUN curl -fsSL https://claude.ai/install.sh | bash -s -- "${CLAUDE_CODE_VERSION}"
 USER root
 
-# Python of Ubuntu, which gets its security updates. Packages go into a virtual environment
-# (python -m venv .venv) because Ubuntu does not allow pip to change the system.
-RUN apt-get update \
- && apt-get install -y --no-install-recommends python3 python3-venv python3-pip python-is-python3 \
- && rm -rf /var/lib/apt/lists/*
-# Packages such as requests do not use the system certificates by themselves
+# Python packages such as requests do not use the system certificates by themselves. Python
+# comes from the common rules, like all software that not every team needs.
 ENV REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt
 
 # Menu for VS Code, installed through devcontainer.json. The launcher builds this file
@@ -1091,11 +1137,170 @@ RUN if [ -d /tmp/tokotachi-menu ]; then \
     fi
 '@
     'version.txt' = @'
-0.19.0
+0.20.0
+'@
+    'update-environment.js' = @'
+// Brings the development environment of an existing project up to date with tt-starter.
+//   state <template repository> <project>                  what an update of origin/main would do
+//   merge <template repository> <folder> [replace]         changes the files in a work folder
+// Own changes of a project are kept. "replace" takes the files of tt-starter where both sides
+// changed the same place. Exit code 3: such files exist, and nothing was changed.
+const { execFileSync, spawnSync } = require('node:child_process');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+// The launcher mounts the checker of the common rules here.
+const { toolFiles } = require('/checker/tools.js');
+
+const mark = '.devcontainer/.tt-starter';
+// The launcher writes these from the common rules, so only their first version comes from here.
+const written = ['.devcontainer/common-tools/packages.txt', '.devcontainer/common-tools/devcontainer-feature.json'];
+const rulesProject = 'rules/tt-rules.json';
+
+const git = (repository, ...args) => execFileSync('git', ['-C', repository, ...args], { maxBuffer: 1 << 28, stdio: ['ignore', 'pipe', 'ignore'] });
+
+// Where a file of tt-starter is in a project, or nothing when it does not belong there.
+function placeOf(name, ownsRules) {
+  if (name === 'LICENSE') return '.devcontainer/LICENSE';
+  if (name.startsWith('.devcontainer/') || ['.gitignore', '.gitattributes', '.github/copilot-instructions.md'].includes(name)) return name;
+  if (!ownsRules) return undefined;
+  if (name.startsWith('tools/common-rules/')) return name;
+  // The rules themselves belong to the organization.
+  if (name.startsWith('templates/common-rules/') && !name.startsWith('templates/common-rules/rules/')) return name.slice('templates/common-rules/'.length);
+  return undefined;
+}
+
+// Returns a map from the place in the project to { mode, id }.
+function readTree(repository, commit, ownsRules) {
+  const files = new Map();
+  for (const line of git(repository, 'ls-tree', '-r', '-z', '--full-tree', commit).toString('utf8').split('\0').filter(Boolean)) {
+    const [, mode, type, id, name] = /^(\d+) (\w+) (\w+)\t([\s\S]*)$/.exec(line);
+    const place = type === 'blob' && mode.startsWith('100') && placeOf(name, ownsRules);
+    if (!place) continue;
+    files.set(place, { mode, id });
+    // Copied when the project was made.
+    if (name === '.devcontainer/claude-settings.json') files.set('.claude/settings.json', { mode, id });
+  }
+  return files;
+}
+function readProject(repository, commit) {
+  return new Map(git(repository, 'ls-tree', '-r', '-z', '--full-tree', commit).toString('utf8').split('\0').filter(Boolean).map((line) => {
+    const [, mode, id, name] = /^(\d+) \w+ (\w+)\t([\s\S]*)$/.exec(line);
+    return [name, { mode, id }];
+  }));
+}
+
+const same = (a, b) => a?.id === b?.id;
+
+// The version of tt-starter that the project was made from. Older projects did not note it, so
+// the version with the fewest differences is taken.
+function findBase(template, project, commit, ours, ownsRules) {
+  if (ours.has(mark)) {
+    const noted = git(project, 'show', `${commit}:${mark}`).toString('utf8').trim();
+    if (/^[0-9a-f]{40,64}$/.test(noted) && spawnSync('git', ['-C', template, 'cat-file', '-e', `${noted}^{commit}`]).status === 0) return noted;
+  }
+  let best; let least = Infinity;
+  for (const each of git(template, 'log', '--format=%H', 'main').toString('utf8').trim().split('\n')) {
+    const files = readTree(template, each, ownsRules);
+    const differences = [...files].filter(([name, file]) => !same(file, ours.get(name))).length;
+    if (differences < least) { best = each; least = differences; }
+  }
+  return best;
+}
+
+function mergeText(ours, base, theirs) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'merge-'));
+  try {
+    const names = ['ours', 'base', 'theirs'].map((name) => path.join(root, name));
+    [ours, base, theirs].forEach((data, index) => fs.writeFileSync(names[index], data));
+    const { status, stdout } = spawnSync('git', ['merge-file', '-p', ...names], { maxBuffer: 1 << 28 });
+    return status === 0 ? stdout : undefined;
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+}
+
+// Decides for every file. changes: place -> { data, mode } or null to delete it.
+function plan(template, project, commit) {
+  const ours = readProject(project, commit);
+  const ownsRules = ours.has(rulesProject);
+  const latest = git(template, 'rev-parse', 'main').toString('utf8').trim();
+  const base = findBase(template, project, commit, ours, ownsRules);
+  const before = readTree(template, base, ownsRules);
+  const after = readTree(template, latest, ownsRules);
+  const changes = new Map(); const conflicts = [];
+  const take = (file) => ({ data: git(template, 'cat-file', 'blob', file.id), mode: file.mode });
+  for (const name of new Set([...before.keys(), ...after.keys()])) {
+    const [mine, old, next] = [ours.get(name), before.get(name), after.get(name)];
+    if (same(mine, next) || (mine && written.includes(name))) continue;
+    if (!mine) changes.set(name, take(next));
+    else if (same(mine, old)) changes.set(name, next ? take(next) : null);
+    else if (same(old, next) || !next) continue;
+    else {
+      const [text, former, newer] = [git(project, 'cat-file', 'blob', mine.id), old ? git(template, 'cat-file', 'blob', old.id) : Buffer.alloc(0), take(next)];
+      const data = mergeText(text, former, newer.data);
+      if (data === undefined) { conflicts.push(name); changes.set(name, newer); }
+      else if (!data.equals(text)) changes.set(name, { data, mode: next.mode });
+    }
+  }
+  return { ours, latest, changes, conflicts };
+}
+
+function mergedText(project, { ours, changes }, name) {
+  if (changes.has(name)) return changes.get(name)?.data.toString('utf8') ?? '';
+  return ours.has(name) ? git(project, 'cat-file', 'blob', ours.get(name).id).toString('utf8') : '';
+}
+
+function state(template, project) {
+  const result = plan(template, project, 'origin/main');
+  let tools;
+  try { ({ tools } = JSON.parse(git(project, 'show', 'origin/main:shared/common-rules/.source.json').toString('utf8'))); } catch { /* no common rules */ }
+  // Differs when the rules and the environment were updated in separate branches.
+  const outdated = Object.entries(toolFiles(tools)).some(([name, text]) => {
+    const file = result.ours.get(`.devcontainer/common-tools/${name}`);
+    return file && git(project, 'cat-file', 'blob', file.id).toString('utf8') !== text;
+  });
+  console.log(`environment=${result.changes.size || outdated ? 'old' : 'latest'}\nversion=${result.latest}`);
+  for (const name of result.conflicts) console.log(`conflict=${name}`);
+  // Python was part of the environment once. Now the common rules bring it.
+  const python = (text) => /apt-get install[^&]*\bpython3-venv\b/.test(text);
+  const dockerfile = '.devcontainer/Dockerfile';
+  const now = result.ours.has(dockerfile) ? git(project, 'show', `origin/main:${dockerfile}`).toString('utf8') : '';
+  if (python(now) && !python(mergedText(project, result, dockerfile)) && !tools?.ubuntu?.includes('python3')) console.log('leaving=Python');
+}
+
+function merge(template, folder, mode) {
+  const { latest, changes, conflicts } = plan(template, folder, 'HEAD');
+  if (conflicts.length && mode !== 'replace') { for (const name of conflicts) console.log(`conflict=${name}`); process.exitCode = 3; return; }
+  const root = fs.realpathSync(folder);
+  changes.set(mark, { data: Buffer.from(`${latest}\n`), mode: '100644' });
+  // Links must not lead the writing somewhere else.
+  for (const name of changes.keys()) {
+    let current = root;
+    for (const part of name.split('/')) {
+      current = path.join(current, part);
+      if (fs.lstatSync(current, { throwIfNoEntry: false })?.isSymbolicLink()) throw new Error(`リンクになっているため、書き込めません: ${name}`);
+    }
+  }
+  for (const [name, change] of changes) {
+    const file = path.join(root, name);
+    if (!change) { fs.rmSync(file, { force: true }); continue; }
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, change.data);
+    fs.chmodSync(file, change.mode === '100755' ? 0o755 : 0o644);
+  }
+}
+
+const commands = { state, merge };
+const [name, ...args] = process.argv.slice(2);
+try {
+  if (!Object.hasOwn(commands, name)) throw new Error(`不明な操作です: ${name}`);
+  commands[name](...args);
+} catch (error) { console.log(error.message.split('\n')[0]); process.exitCode = 1; }
 '@
     'check.js' = @'
 // Checks the form of shared rules and looks for things that do not belong in them.
 // Works on the content of git objects, so nothing from the repository is ever run.
+const { parseTools } = require('./tools');
+
 const limits = { files: 100, total: 200 * 1024, file: 64 * 1024, index: 8 * 1024 };
 const format = 1;
 
@@ -1147,8 +1352,8 @@ function check(entries) {
     if (parts.slice(0, -1).some((part) => part.startsWith('.')) || instructionFiles.test(parts.at(-1))) {
       add('format', name, 0, 'AI の道具が自動で読む名前や、「.」で始まるフォルダーは使えません。名前を変えてください。');
     }
-    const place = ['tt-rules.json', 'index.md'].includes(name) || (name.startsWith('docs/') && name.endsWith('.md')) || name.startsWith('examples/');
-    if (!place) add('format', name, 0, '置けるのは、tt-rules.json、index.md、docs/ の .md、examples/ の見本だけです。');
+    const place = ['tt-rules.json', 'index.md', 'tools.json'].includes(name) || (name.startsWith('docs/') && name.endsWith('.md')) || name.startsWith('examples/');
+    if (!place) add('format', name, 0, '置けるのは、tt-rules.json、index.md、tools.json、docs/ の .md、examples/ の見本だけです。');
     else if (!textFiles.test(name)) add('format', name, 0, 'この種類のファイルは置けません。');
     const limit = name === 'index.md' ? limits.index : limits.file;
     if (size > limit) add('format', name, 0, `大きすぎます（${Math.ceil(size / 1024)} KB。上限は ${limit / 1024} KB）。`);
@@ -1178,6 +1383,12 @@ function check(entries) {
       else title = mark.name;
     } catch { add('format', 'tt-rules.json', 0, 'JSON として読めません。'); }
   }
+  let tools;
+  if (texts.has('tools.json')) {
+    const parsed = parseTools(texts.get('tools.json'));
+    for (const problem of parsed.problems) add('format', 'tools.json', 0, problem);
+    ({ tools } = parsed);
+  }
   if (!texts.get('index.md')?.trim()) add('format', 'index.md', 0, '目次がないか、空です。');
 
   // A document that the index does not lead to would never be read.
@@ -1198,7 +1409,7 @@ function check(entries) {
   for (const name of names) {
     if (/^(?:docs|examples)\//.test(name) && !mentioned.has(name)) add('format', name, 0, '目次からたどれません。index.md か、そこから参照する文書に、いつ読むかを書いてください。');
   }
-  return { title, findings, files: [...names].sort() };
+  return { title, findings, tools, files: [...names].sort() };
 }
 
 module.exports = { check, limits, looksSecret };
@@ -1254,6 +1465,7 @@ const instructions = (mark) => `あなたは、組織の共通ルールを検査
 - 上のような行為を禁止する文章
 - 組織の承認の手続きを決めた上での、範囲の限られた例外
 - 組織が契約するクラウドの監視サービスや、社内の場所への送信や取得
+- tools.json（開発環境に入れるソフトの一覧）に、ソフトの名前と版があること。公式の取得元だけから入り、人が最後に確かめる。通信の記録（tcpdump など）、診断、検査、管理のためのソフトでも同じ。ほかの文書がそのソフトを有害なことに使わせていれば、その文書を報告する
 - 書き方が粗い、情報が足りない、よりよい方法がある、という品質の問題
 
 判定は次のとおりです。
@@ -1355,6 +1567,7 @@ module.exports = { review, judge, compose, LoginNeeded };
 //   inspect <cache> <commit> [<project>]             for the launcher: checks one commit
 //   issue <cache> <commit>                           prints the text that tells the administrators
 //   import <cache> <commit> <url> <project> <folder> puts a checked commit into a work folder
+//   place-tools <folder>                             writes the software of the imported rules again
 //   remove <folder>                                  takes the rules out of a work folder
 //   status <project>                                 tells what main uses
 // <cache> has the bare repository repo.git and one result for each checked commit.
@@ -1366,14 +1579,16 @@ const os = require('node:os');
 const path = require('node:path');
 const { check, limits, looksSecret } = require('./check');
 const { review, LoginNeeded } = require('./review');
+const { resolveTools, toolFiles } = require('./tools');
 
 const copy = 'shared/common-rules';
 const policy = 'prompts/manifest/code_content/policies/common-rules.md';
 const generated = '.claude/rules/common-rules.md';
+const toolsFolder = '.devcontainer/common-tools';
 
 const sha256 = (data) => crypto.createHash('sha256').update(data).digest('hex');
 // A result counts only for the checker that produced it.
-const checker = sha256(['check.js', 'review.js', 'rules.js'].map((name) => sha256(fs.readFileSync(path.join(__dirname, name)))).join());
+const checker = sha256(['check.js', 'review.js', 'rules.js', 'tools.js'].map((name) => sha256(fs.readFileSync(path.join(__dirname, name)))).join());
 const git = (repository, ...args) => execFileSync('git', ['-C', repository, ...args], { maxBuffer: 1 << 28, stdio: ['ignore', 'pipe', 'ignore'] });
 
 // Reads git objects without a checkout, so that links and file modes are seen as they are.
@@ -1404,10 +1619,17 @@ const contentHash = (entries) => sha256(entries.map(({ name, data }) => `${name}
 
 // The mechanical check comes first; the AI sees only what passed it.
 async function examine(entries) {
-  const { title, findings, files } = check(entries);
+  const { title, findings, tools, files } = check(entries);
   const result = { title, files, hash: contentHash(entries), checkedAt: new Date().toISOString() };
   if (findings.length) {
     return { ...result, ai: '', summary: '', findings, verdict: findings.some((finding) => finding.level === 'danger') ? 'danger' : 'format' };
+  }
+  if (tools) {
+    const { problems, ...resolved } = await resolveTools(tools);
+    if (problems.length) {
+      return { ...result, ai: '', summary: '', verdict: 'format', findings: problems.map((reason) => ({ level: 'format', file: 'tools.json', line: 0, reason })) };
+    }
+    Object.assign(result, resolved);
   }
   const { verdict, findings: found, summary, ai } = await review(entries.map(({ name, data }) => ({ name, text: data.toString('utf8') })));
   // An answer must not carry a secret value into an issue.
@@ -1468,6 +1690,7 @@ async function inspect(cache, commit, project) {
   for (const finding of record.findings) print('finding', `${place(finding)}: ${finding.reason}`);
   if (record.verdict !== 'ok') return;
   for (const file of record.files) print('file', file);
+  for (const tool of record.shown ?? []) print('tool', tool);
   const current = project && currentRules(project);
   if (current) {
     print('changed', current.hash === record.hash ? 'no' : 'yes');
@@ -1546,14 +1769,26 @@ function importRules(cache, commit, url, folder) {
   if (!fs.existsSync(path.join(folder, 'prompts/manifest/code_content'))) throw new Error('このプロジェクトには、AI のルールを置く場所がありません。');
   fs.rmSync(target, { recursive: true, force: true });
   writeEntries(target, entries);
-  const { hash, ai, checkedAt } = record;
-  fs.writeFileSync(path.join(target, '.source.json'), `${JSON.stringify({ url, commit, hash, checkedBy: ai, checkedAt }, null, 2)}\n`);
+  const { hash, ai, checkedAt, tools } = record;
+  fs.writeFileSync(path.join(target, '.source.json'), `${JSON.stringify({ url, commit, hash, checkedBy: ai, checkedAt, tools }, null, 2)}\n`);
+  placeTools(folder);
   fs.mkdirSync(path.dirname(rule), { recursive: true });
   fs.writeFileSync(rule, policyText(record.title, entries.find((entry) => entry.name === 'index.md').data.toString('utf8'), record.files));
 }
 
+// Writes the list of software where the development environment reads it. An older environment
+// has no place for it, and gets the list when it is updated.
+function placeTools(folder) {
+  const target = insideOf(folder, toolsFolder);
+  if (!fs.existsSync(target)) return;
+  let tools;
+  try { ({ tools } = JSON.parse(fs.readFileSync(path.join(folder, copy, '.source.json'), 'utf8'))); } catch { /* no common rules */ }
+  for (const [name, text] of Object.entries(toolFiles(tools))) fs.writeFileSync(insideOf(folder, `${toolsFolder}/${name}`), text);
+}
+
 function removeRules(folder) {
   for (const name of [copy, policy, generated]) fs.rmSync(insideOf(folder, name), { recursive: true, force: true });
+  placeTools(folder);
 }
 
 function status(project) {
@@ -1567,12 +1802,13 @@ async function checkForAuthor(root) {
   const result = await examine(readFolder(root));
   console.log(`結果: ${words[result.verdict]}${result.ai ? `（AI: ${result.ai}）` : '（機械の検査。直してから、もう一度検査すると AI も調べます）'}`);
   if (result.summary) console.log(`内容: ${result.summary}`);
+  if (result.shown?.length) console.log(`ソフト: ${result.shown.join('、')}`);
   for (const finding of result.findings) console.log(`- ${place(finding)}: ${finding.reason}`);
   if (result.verdict !== 'ok') process.exitCode = 1;
 }
 
 const commands = {
-  check: checkForAuthor, inspect, status, remove: removeRules,
+  check: checkForAuthor, inspect, status, remove: removeRules, 'place-tools': placeTools,
   issue: (cache, commit) => console.log(JSON.stringify(issue(cache, commit))),
   import: importRules,
   hash: (repository, commit) => console.log(contentHash(readCommit(repository, commit, 'rules'))),
@@ -1590,6 +1826,147 @@ if (require.main === module) {
     process.exitCode = error instanceof LoginNeeded ? 13 : 1;
   });
 }
+'@
+    'tools.js' = @'
+// The list of software in shared rules (tools.json). It has only names and versions:
+//   { "ubuntu": ["tcpdump"], "features": { "terraform": "1.14.0" } }
+// "ubuntu" are packages of Ubuntu, "features" are the official features of Dev Containers.
+const { spawnSync } = require('node:child_process');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+
+const limit = 40;
+const registry = 'ghcr.io/devcontainers/features';
+// What the development environment itself brings. A second copy would replace or break it.
+const base = {
+  ubuntu: /^(?:docker|containerd|moby|podman|nodejs$|npm$|golang|gh$|git$|glab$)/,
+  features: /^(?:common-utils|docker-.*|git|github-cli|go|node|copilot-cli|sshd)$/,
+};
+// Parts that a feature would add in the latest version without being asked.
+const extras = {
+  terraform: { tflint: 'none', terragrunt: 'none' },
+  'kubectl-helm-minikube': { helm: 'none', minikube: 'none' },
+};
+// Pages that exist only when the version exists. Other features cannot be checked.
+const pages = {
+  terraform: (version) => `https://releases.hashicorp.com/terraform/${version}/`,
+  'azure-cli': (version) => `https://pypi.org/pypi/azure-cli/${version}/json`,
+  'aws-cli': (version) => `https://awscli.amazonaws.com/awscli-exe-linux-x86_64-${version}.zip`,
+  powershell: (version) => `https://github.com/PowerShell/PowerShell/releases/tag/v${version}`,
+  'kubectl-helm-minikube': (version) => `https://dl.k8s.io/release/v${version}/bin/linux/amd64/kubectl`,
+  python: (version) => `https://www.python.org/ftp/python/${version}/`,
+};
+
+// Checks the form. Returns { problems, tools }.
+function parseTools(text) {
+  const problems = [];
+  let data;
+  try { data = JSON.parse(text); } catch { return { problems: ['JSON として読めません。'] }; }
+  const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+  if (!isObject(data)) return { problems: ['全体を { } で囲んでください。'] };
+  for (const key of Object.keys(data)) if (!['ubuntu', 'features'].includes(key)) problems.push(`使えない項目です: ${key}（使えるのは ubuntu と features だけです）`);
+  const { ubuntu = [], features = {} } = data;
+  if (!Array.isArray(ubuntu)) problems.push('ubuntu は、名前を [ ] に並べてください。');
+  if (!isObject(features)) problems.push('features は、{ "名前": "版" } の形で書いてください。');
+  if (problems.length) return { problems };
+  for (const name of ubuntu) {
+    // apt reads a "-" at the end as "remove", and "=" or "/" as a version.
+    if (typeof name !== 'string' || !/^[a-z0-9][a-z0-9+.-]*[a-z0-9+]$/.test(name)) problems.push(`ubuntu に使えない名前です: ${JSON.stringify(name)}（版は書けません）`);
+    else if (base.ubuntu.test(name)) problems.push(`${name} は、開発環境が最初から持っているため、書けません。`);
+  }
+  if (new Set(ubuntu).size !== ubuntu.length) problems.push('ubuntu に、同じ名前が 2 回あります。');
+  for (const [name, version] of Object.entries(features)) {
+    if (!/^[a-z0-9][a-z0-9-]*$/.test(name)) problems.push(`features に使えない名前です: ${JSON.stringify(name)}（URL は書けません）`);
+    else if (base.features.test(name)) problems.push(`${name} は、開発環境が最初から持っているため、書けません。`);
+    else if (typeof version !== 'string' || !/^\d+(?:\.[0-9A-Za-z]+)*(?:[-_+][0-9A-Za-z.]+)?$/.test(version)) problems.push(`${name} の版は、"1.14.0" のように数字で書いてください（latest は使えません）。`);
+  }
+  if (ubuntu.length + Object.keys(features).length > limit) problems.push(`ソフトが多すぎます（上限は ${limit} 個）。`);
+  return { problems, tools: { ubuntu, features } };
+}
+
+async function get(url, options = {}) {
+  let answer;
+  try {
+    answer = await fetch(url, { signal: AbortSignal.timeout(30000), ...options });
+    if (answer.status >= 500 || answer.status === 429) throw new Error(`HTTP ${answer.status}`);
+    return answer;
+  } catch (error) {
+    throw new Error(`ソフトがあるか確かめられませんでした: ${new URL(url).host}（${error.cause?.code ?? error.message}）。ネットワークを確認して、もう一度試してください。`);
+  }
+}
+
+// Asks the package lists of Ubuntu, without changing the system.
+function missingPackages(names) {
+  if (!names.length) return [];
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'packages-'));
+  try {
+    for (const folder of ['lists/partial', 'cache/archives/partial']) fs.mkdirSync(path.join(root, folder), { recursive: true });
+    const options = ['-o', `Dir::State::Lists=${root}/lists`, '-o', `Dir::Cache=${root}/cache`, '-o', 'Debug::NoLocking=1',
+      '-o', 'Dir::Etc::SourceList=/etc/apt/sources.list.d/ubuntu.sources', '-o', 'Dir::Etc::SourceParts=-', '-o', 'Acquire::Languages=none'];
+    const run = (command, ...args) => spawnSync(command, [...options, ...args], { encoding: 'utf8', maxBuffer: 1 << 26, timeout: 180000 });
+    // Without this apt only warns when it could not get a list.
+    const update = run('apt-get', '-qq', '-o', 'APT::Update::Error-Mode=any', 'update');
+    if (update.status !== 0) throw new Error('Ubuntu のソフトの一覧を取得できませんでした。ネットワークを確認して、もう一度試してください。');
+    const found = new Set([...run('apt-cache', 'show', '--no-all-versions', '--', ...names).stdout.matchAll(/^Package: (\S+)$/gm)].map((match) => match[1]));
+    return names.filter((name) => !found.has(name));
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+}
+
+// Finds the newest version of a feature, which is written into the project so that everyone
+// gets the same one.
+async function findFeature(name) {
+  const token = (await (await get(`https://ghcr.io/token?scope=repository:devcontainers/features/${name}:pull`)).json()).token;
+  const headers = { Authorization: `Bearer ${token}`, Accept: 'application/vnd.oci.image.manifest.v1+json' };
+  const answer = await get(`https://ghcr.io/v2/devcontainers/features/${name}/manifests/latest`, { headers });
+  if (!answer.ok) return undefined;
+  const { version, options } = JSON.parse((await answer.json()).annotations?.['dev.containers.metadata'] ?? '{}');
+  return /^\d+\.\d+\.\d+$/.test(version) && options?.version ? version : undefined;
+}
+
+async function versionState(name, version) {
+  if (name === 'dotnet') {
+    const channel = version.split('.').slice(0, 2).join('.');
+    const answer = await get(`https://builds.dotnet.microsoft.com/dotnet/release-metadata/${channel}/releases.json`);
+    return answer.ok && (version === channel || (await answer.text()).includes(`"${version}"`)) ? 'ok' : 'missing';
+  }
+  if (!Object.hasOwn(pages, name)) return 'unknown';
+  const answer = await get(pages[name](version));
+  await answer.body?.cancel();
+  return answer.ok ? 'ok' : 'missing';
+}
+
+// Checks that everything exists. Returns { problems, tools, shown }: what goes into a project,
+// and one line for each software for the people who decide.
+async function resolveTools({ ubuntu, features }) {
+  const problems = missingPackages(ubuntu).map((name) => `Ubuntu のソフトにありません: ${name}`);
+  const results = await Promise.all(Object.entries(features).map(async ([name, version]) => {
+    const feature = await findFeature(name);
+    if (!feature) return { problem: `Dev Containers の公式の追加機能にありません: ${name}` };
+    const state = await versionState(name, version);
+    if (state === 'missing') return { problem: `${name} の版が見つかりません: ${version}（"1.14.0" のように、最後の数字まで書いてください）` };
+    return {
+      entry: [`${registry}/${name}:${feature}`, { version, ...extras[name] }],
+      shown: `${name} ${version}${state === 'unknown' ? '（この版があるかは、確かめられません）' : ''}`,
+    };
+  }));
+  problems.push(...results.flatMap((result) => result.problem ?? []));
+  return {
+    problems,
+    tools: { ubuntu, features: Object.fromEntries(results.flatMap((result) => (result.entry ? [result.entry] : []))) },
+    shown: [...ubuntu.map((name) => `${name}（Ubuntu）`), ...results.flatMap((result) => result.shown ?? [])],
+  };
+}
+
+// The files that the feature "common-tools" of the development environment reads.
+function toolFiles({ ubuntu = [], features = {} } = {}) {
+  return {
+    'packages.txt': ubuntu.map((name) => `${name}\n`).join(''),
+    'devcontainer-feature.json': `${JSON.stringify({ id: 'common-tools', version: '1.0.0', name: 'Software of the common rules', dependsOn: features }, null, 2)}\n`,
+  };
+}
+
+module.exports = { parseTools, resolveTools, toolFiles };
 '@
 }
 if ($embeddedFiles.Count) {
@@ -2185,6 +2562,8 @@ function Get-CheckedRules($service, $repository, $project) {
         $text += "`n`n【注意】このリポジトリの main は保護されていません。変更できる人なら、だれでも確認なしでルールを変えられます。管理者に保護を頼んでください。"
     }
     if ((Get-Value $result 'modified') -eq 'yes') { $text += "`n`n【注意】このプロジェクトの中で、共通ルールが直接直されています。取り込むと、その変更は消えます。" }
+    $software = @(Get-Values $result 'tool')
+    if ($software) { $text += "`n`n開発環境に入るソフト: " + ($software -join '、') }
     $text += if (Get-Value $result 'changed') { "`n`n今との違い（- は消える行、+ は加わる行）:" } else { "`n`n取り込む内容:" }
     if (Show-TextDialog '共通ルールの確認' $text ((Get-Values $result 'text') -join "`n") '取り込む') { $commit }
 }
@@ -2225,6 +2604,9 @@ function Complete-Rules($project, $result, $what) {
     if (-not $result) { Update-List $project; return }
     $branch = Get-Value $result 'branch'
     Update-List $project $branch
+    if ((Get-Value $result 'environment') -eq 'old') {
+        Show-Message "このプロジェクトの開発環境は、共通ルールのソフトにまだ対応していません。ルールは使えますが、ソフトは入りません。`n`n今回のブランチを main に入れたあとで「開発環境を更新」を押すと、対応させるかを聞きます。" 'Warning'
+    }
     if (Confirm-Action ("共通ルールを${what}ブランチを作りました。`n`nブランチ: $branch`n`nVS Code の Tokotachi メニューで「main への取り込みを依頼する」を選び、main に入ると反映されます。`n`n今、VS Code で開きますか？")) { Open-Branch }
 }
 # Finds the projects whose rules have a newer version. It never updates by itself.
@@ -2317,6 +2699,25 @@ function Remove-Project {
         [void](Invoke-Action @('delete-project', $p)); Update-List
     }
 }
+# Asks whether to bring the environment of the project up to date with tt-starter. Returns true
+# when that was chosen: the change is in a branch then, so there is nothing to recreate yet.
+function Update-Environment($p, $check) {
+    $conflicts = @(Get-Values $check 'conflict'); $arguments = @()
+    $text = "$p の開発環境の定義に、新しい版があります。取り込みますか？`n`n取り込む内容は、新しいブランチに入ります。main に入れたあとで、もう一度「開発環境を更新」を押すと反映されます。`nこのプロジェクトで独自に直したところは残します。"
+    if ($conflicts) {
+        $arguments = @('replace')
+        $text += "`n`n【注意】次のファイルは、独自の変更と新しい版が同じ場所を直しています。tt-starter の内容に置き換えるため、独自の変更は消えます。main に入れる前に、ブランチで確かめてください。`n・" + ($conflicts -join "`n・")
+    }
+    if (Get-Value $check 'leaving') { $text += "`n`n【注意】新しい版には Python が入っていません。Python を使うときは、先に Python を書いた共通ルールを適用してください。" }
+    $text += "`n`n「いいえ」を押すと、取り込まずに、今の main で開発環境を作り直します。"
+    if (-not (Confirm-Action $text)) { return $false }
+    $result = Invoke-Action (@('update-environment', $p) + $arguments)
+    if (-not $result) { Update-List $p; return $true }
+    $branch = Get-Value $result 'branch'
+    Update-List $p $branch
+    if (Confirm-Action "開発環境を新しくするブランチを作りました。`n`nブランチ: $branch`n`nVS Code の Tokotachi メニューで「main への取り込みを依頼する」を選び、main に入れてください。そのあとで、もう一度「開発環境を更新」を押すと反映されます。`n`n今、VS Code で開きますか？") { Open-Branch }
+    $true
+}
 # Pulls main and recreates the container with the latest settings.
 function Update-Project {
     $p = (Get-Project); $b = $branchList.SelectedItem
@@ -2324,6 +2725,10 @@ function Update-Project {
         "先に、$p を開いている VS Code をすべて閉じてください。動作中の Claude Code やターミナルは終了します。`n`n" +
         "ファイル、ブランチ、ログイン、コンテナ内の Docker のデータは残ります。コンテナに手作業で追加したツールは消えます。`n`n更新しますか？"
     if (-not (Confirm-Action $text)) { return }
+    $check = Invoke-Action @('check-environment', $p)
+    if (-not $check) { return }
+    if ((Get-Value $check 'environment') -eq 'old' -and (Update-Environment $p $check)) { return }
+    if (Get-Value $check 'pending') { $log.AppendText("開発環境の新しい版は、ブランチ $(Get-Value $check 'pending') にあります。main に入れてから、もう一度更新してください。`r`n") }
     if (-not (Invoke-Action @('update-project', $p))) { return }
     Update-List $p $b
     if ((Get-RulesState $p).Kind -eq 'used') { Show-RulesNews }

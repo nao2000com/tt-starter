@@ -15,9 +15,11 @@ fi
 # Without a login, GitHub allows only 60 requests per hour for a whole office network.
 if token="$(gh auth token 2>/dev/null)"; then export GITHUB_TOKEN="$token"; fi
 echo "Tokotachi の初期ファイルを取得しています..."
+# The launcher updates the environment later, and needs to know what it started from.
+git rev-parse HEAD >.devcontainer/.tt-starter
 log="$(mktemp)"; trap 'rm -f "$log"' EXIT
 { tt scaffold --default --yes && tt scaffold project axsh-go-standard --default --yes &&
-  cp .devcontainer/python-rules.md prompts/manifest/code_content/policies/ &&
+  if [ "${1:-}" = common-rules ]; then cp -r templates/common-rules/. .; fi &&
   tt prompt update --target claude; } </dev/null >"$log" 2>&1 ||
   {
     tr '\r' '\n' <"$log" | grep -iE 'error|fail' | head -n 5
@@ -34,7 +36,7 @@ log="$(mktemp)"; trap 'rm -f "$log"' EXIT
 [ -e .claude/settings.json ] || cp .devcontainer/claude-settings.json .claude/settings.json
 
 # The template and the checker are only for projects that hold common rules.
-if [ "${1:-}" = common-rules ]; then cp -r templates/common-rules/. .; else git rm -rq --ignore-unmatch tools/common-rules; fi
+if [ "${1:-}" != common-rules ]; then git rm -rq --ignore-unmatch tools/common-rules; fi
 git rm -rq --ignore-unmatch templates docs
 # The license covers only the files of tt-starter, not the new project.
 if [ -f LICENSE ]; then git mv LICENSE .devcontainer/LICENSE; fi

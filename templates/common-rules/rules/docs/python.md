@@ -1,19 +1,6 @@
----
-apiVersion: agent.meta/v1
-kind: policy
-id: python-rules
-uid: 5b0c1a52-6a0e-4b57-9d0c-2f4f5f0a7c11
-title: Python Rules
-scope: path
-activation:
-    mode: trigger
-paths:
-    - "**/*.py"
-    - "**/requirements*.txt"
----
-# Python のルール (Python Rules)
+# Python
 
-本プロジェクトの言語の決まりは変えない。Python は、人が Python を使うと指示したときだけ使う。使うときは、次を守る。
+プロジェクトの言語の決まりは変えない。Python は、人が Python を使うと指示したときだけ使う。使うときは、次を守る。
 
 - 部品（パッケージ）は、使うフォルダーの仮想環境に入れる。システムには入れず、`--break-system-packages` も使わない。
   - 作る: `python -m venv .venv`
