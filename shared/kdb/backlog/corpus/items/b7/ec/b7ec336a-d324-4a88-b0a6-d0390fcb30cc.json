@@ -1,0 +1,23 @@
+{
+  "phase": "000-foundation",
+  "branch": "main",
+  "file_name": "web-version-as-separate-project",
+  "slug": "",
+  "title": "ブラウザーだけで使う Web 版を作るか",
+  "state": "未確認",
+  "state_date": "2027-01-01",
+  "kind": "先送り",
+  "ask_to": "持ち主",
+  "due": "手元での試作のあと",
+  "origin": "壁打ち（2027-01-01）",
+  "decision": "",
+  "problem": "PC に何も入れず、チームで使える形の要望がある。画面は「次にすること」とチャットだけにする構想",
+  "current_handling": "作る場合は tt-starter と別のプロジェクトにする。tt-starter には機能を足さない",
+  "options": "Coder と OpenCode を組み合わせる案を、先に手元の試作で確かめる",
+  "questions": "",
+  "after_decision": "試作の結論を、知識メモにも短く残す",
+  "history": "2027-01-01 これまでの検討から登録",
+  "created_at": "2027-01-01",
+  "updated_at": "2027-01-01",
+  "uuid": "b7ec336a-d324-4a88-b0a6-d0390fcb30cc"
+}

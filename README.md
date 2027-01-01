@@ -3,9 +3,10 @@
 [Tokotachi（tt）](https://github.com/axsh/tokotachi) と Claude Code / GitHub Copilot を、Windows の画面操作だけで、全員が同じ環境で使えるようにするものです。
 
 - 開発環境（git、Go、Node.js、GitHub CLI、GitLab CLI、Claude Code、GitHub Copilot CLI、tt、Docker）は、コンテナにまとめてあります。Python、Terraform など、チームで変わるソフトは [共通ルール](#共通ルール任意) で足せます。
-- Tokotachi のファイルは入っていません。プロジェクトを作るときに、`tt` が公開元から最新のものを取得します。
+- プロジェクトを作るときに、`tt` が Tokotachi のファイルの最新のものを公開元から取得します。tt-starter 自身の経緯や仕様書は、作ったプロジェクトには入りません。
 - プロジェクトの保存先は、GitHub と、社内などに立てた GitLab から選べます。
 - 作った背景と、できることの紹介: [スライド（15 枚）](https://github.com/nao2000com/tt-starter/blob/main/docs/introduction.md)
+- 決めた理由、検討中のこと、変更の提案のしかた: [経緯と開発](https://github.com/nao2000com/tt-starter/blob/main/docs/development.md)
 - Windows 専用です。macOS や Linux では、[tt の公式の手順](https://github.com/axsh/tokotachi#readme) に従ってください。
 
 個人が作った非公式のもので、Tokotachi の開発元（axsh）や、Anthropic、GitHub、GitLab とは関係ありません。
@@ -101,6 +102,8 @@ VS Code の左の **Tokotachi メニュー**（チェックリストのアイコ
 
 ## tt-starter を変更する人へ
 
+- 先に [経緯と開発](https://github.com/nao2000com/tt-starter/blob/main/docs/development.md) を読んでください。決めた理由と、まだ決めていないことがあります。
+- 作ったプロジェクトに入れるファイルは、`.devcontainer/setup-project.sh` に書いたものだけです。新しく配るものを足したら、そこにも書いてください。
 - ランチャーのボタンやメニューの項目を変えたら、`docs/launcher.md` と `docs/menu.md` も直してください。
 - 各ツールの版は [.devcontainer/Dockerfile](.devcontainer/Dockerfile) の `ARG` と、[.devcontainer/devcontainer.json](.devcontainer/devcontainer.json) の `features` で固定しています。
 - ランチャーは `tools/windows/open-project.ps1` と `manage-projects.sh` を直し、`tools/windows/build-launcher.sh` で 1 ファイルに作り直します。Dockerfile を変えたときも作り直してください。配るときは、先に `tools/windows/version.txt` の版を上げます。上げないと、お知らせが出ません。
@@ -112,6 +115,8 @@ VS Code の左の **Tokotachi メニュー**（チェックリストのアイコ
 
 ## ライセンス
 
-tt-starter のファイルは [MIT License](LICENSE) です。作ったプロジェクトでは `.devcontainer/LICENSE` に移し、自分で書いたコードには適用しません。
+tt-starter が作ったファイルは [MIT License](https://github.com/nao2000com/tt-starter/blob/main/LICENSE) です。作ったプロジェクトでは `.devcontainer/LICENSE` に移し、自分で書いたコードには適用しません。
+
+tt-starter 自身の開発に使う Tokotachi のファイルは [GPL-3.0](https://github.com/nao2000com/tt-starter/blob/main/LICENSE-tokotachi) で、著作権は [Tokotachi](https://github.com/axsh/tokotachi) の作者にあります。対象は [経緯と開発](https://github.com/nao2000com/tt-starter/blob/main/docs/development.md#ライセンス) に書いています。
 
 `tt` が取得した Tokotachi のファイルと、コンテナに入る各ツールには、それぞれのライセンスや利用規約が適用されます。プロジェクトを公開する前に確認してください。

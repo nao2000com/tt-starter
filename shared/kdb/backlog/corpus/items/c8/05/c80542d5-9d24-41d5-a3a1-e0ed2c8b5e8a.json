@@ -1,0 +1,23 @@
+{
+  "phase": "000-foundation",
+  "branch": "main",
+  "file_name": "gitlab-url-with-port-cannot-log-in",
+  "slug": "",
+  "title": "GitLab の URL にポート番号があると、ログインできない",
+  "state": "未確認",
+  "state_date": "2027-01-01",
+  "kind": "先送り",
+  "ask_to": "",
+  "due": "使う人がいたとき、または次の版",
+  "origin": "使い捨ての GitLab での試験（2027-01-01、0.20.0）",
+  "decision": "",
+  "problem": "http://gitlab.example.com:8929 のような URL は、設定はできるが、正しいトークンでもログインに失敗する。glab api の --hostname が、ポート番号付きの名前を受け付けないため（invalid hostname）。画面には原因が出ない",
+  "current_handling": "ポート番号のない URL だけで使える",
+  "options": "glab に渡す方法を変える（環境変数 GITLAB_HOST など） / 設定するときに断り、理由を示す",
+  "questions": "",
+  "after_decision": "manage-projects.sh の glab を呼ぶ所と、共通ルールの課題の作成、開発コンテナの中の確認も直し、使い捨ての GitLab をポート番号付きで動かして試す",
+  "history": "2027-01-01 試験で見つけた",
+  "created_at": "2027-01-01",
+  "updated_at": "2027-01-01",
+  "uuid": "c80542d5-9d24-41d5-a3a1-e0ed2c8b5e8a"
+}

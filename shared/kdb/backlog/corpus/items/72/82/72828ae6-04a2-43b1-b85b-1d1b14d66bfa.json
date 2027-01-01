@@ -1,0 +1,23 @@
+{
+  "phase": "000-foundation",
+  "branch": "main",
+  "file_name": "automatic-checks-for-tt-starter",
+  "slug": "",
+  "title": "tt-starter の変更を自動で検査するか",
+  "state": "未確認",
+  "state_date": "2027-01-01",
+  "kind": "先送り",
+  "ask_to": "持ち主",
+  "due": "ほかの人の変更を受け取る前",
+  "origin": "改善案の一覧",
+  "decision": "",
+  "problem": "今は手元の試験だけで確かめている。ほかの人の変更を受け取ると、ランチャーの作り直し忘れなどを見落とすおそれがある",
+  "current_handling": "変更のたびに手元で確かめる",
+  "options": "GitHub Actions で、ランチャーの作り直し忘れ、文法、検査の見本を調べる",
+  "questions": "",
+  "after_decision": "tt-starter に自動検査を加え、CONTRIBUTING.md に書く",
+  "history": "2027-01-01 これまでの検討から登録",
+  "created_at": "2027-01-01",
+  "updated_at": "2027-01-01",
+  "uuid": "72828ae6-04a2-43b1-b85b-1d1b14d66bfa"
+}

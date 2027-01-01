@@ -1,0 +1,23 @@
+{
+  "phase": "000-foundation",
+  "branch": "main",
+  "file_name": "verify-merged-guard-in-ai-panels",
+  "slug": "",
+  "title": "マージ後に AI を止める仕組みを、VS Code の画面で確かめていない",
+  "state": "未確認",
+  "state_date": "2027-01-01",
+  "kind": "確認事項",
+  "ask_to": "使っている人",
+  "due": "1.0.0 の前",
+  "origin": "0.15.0 の確認の残り",
+  "decision": "",
+  "problem": "Claude Code と Copilot のコマンド版では止まることを確かめた。VS Code の中の画面では、サインインが必要で未確認",
+  "current_handling": "お知らせは別の仕組みなので、止まらなくても気づける",
+  "options": "",
+  "questions": "マージ済みのブランチで依頼を送ると、止まるか",
+  "after_decision": "止まらない画面があれば、説明に書く",
+  "history": "2027-01-01 これまでの検討から登録",
+  "created_at": "2027-01-01",
+  "updated_at": "2027-01-01",
+  "uuid": "a2b6a126-f481-488f-a507-51b9377fe68b"
+}

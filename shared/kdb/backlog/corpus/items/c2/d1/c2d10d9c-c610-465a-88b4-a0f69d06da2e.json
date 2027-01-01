@@ -1,0 +1,23 @@
+{
+  "phase": "000-foundation",
+  "branch": "main",
+  "file_name": "verify-on-company-network-and-gitlab",
+  "slug": "",
+  "title": "会社の PC、通信を検査するネットワーク、本物の GitLab での確認",
+  "state": "未確認",
+  "state_date": "2027-01-01",
+  "kind": "確認事項",
+  "ask_to": "社内で使う人",
+  "due": "1.0.0 の前",
+  "origin": "0.14.0 より後の会社向けの対応",
+  "decision": "",
+  "problem": "手元では、使い捨ての GitLab CE と試験用の証明書で確かめた。実際の環境では、GitLab の版、権限、通信の制限が違う可能性がある",
+  "current_handling": "うまくいかない報告があれば、そのつど直す",
+  "options": "",
+  "questions": "セットアップ確認が全部通るか。作成、取り込み依頼、マージ後の片付けまで進めるか",
+  "after_decision": "直した内容を docs/launcher.md の困ったときに加える",
+  "history": "2027-01-01 これまでの検討から登録\n2027-01-01 使い捨ての GitLab CE 19.7 で、作成からマージ後の片付け、共通ルールの更新と停止まで通ることを確かめた。会社の環境は未確認",
+  "created_at": "2027-01-01",
+  "updated_at": "2027-01-01",
+  "uuid": "c2d10d9c-c610-465a-88b4-a0f69d06da2e"
+}

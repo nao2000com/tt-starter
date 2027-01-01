@@ -1,0 +1,23 @@
+{
+  "phase": "000-foundation",
+  "branch": "main",
+  "file_name": "verify-with-real-github-end-to-end",
+  "slug": "",
+  "title": "本物の GitHub で、共通ルールを通しで確かめていない",
+  "state": "決着",
+  "state_date": "2027-01-01",
+  "kind": "確認事項",
+  "ask_to": "持ち主",
+  "due": "1.0.0 の前",
+  "origin": "0.20.0 の確認の残り",
+  "decision": "2027-01-01 に、本物の GitHub の非公開リポジトリで、作成、検査、適用、取り込み依頼、マージ後の片付け、更新、危険なルールの停止と課題の作成を確かめた。ランチャーの画面ではなく、その中で動く処理を直接動かした",
+  "problem": "共通ルールの作成、検査、適用、更新、課題の作成は、手元の代わりのリポジトリで確かめた。本物の GitHub では一部しか試していない",
+  "current_handling": "動く見込みだが、確かめていないと伝えている",
+  "options": "",
+  "questions": "test 用のリポジトリを GitHub に作ってよいか",
+  "after_decision": "結果を知識メモに書き、不具合は別の項目にする",
+  "history": "2027-01-01 これまでの検討から登録",
+  "created_at": "2027-01-01",
+  "updated_at": "2027-01-01",
+  "uuid": "a015a824-bc52-4ac4-be9c-ef94fe93518c"
+}

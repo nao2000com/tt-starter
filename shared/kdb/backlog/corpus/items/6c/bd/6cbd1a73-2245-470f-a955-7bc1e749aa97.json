@@ -1,0 +1,23 @@
+{
+  "phase": "000-foundation",
+  "branch": "main",
+  "file_name": "when-to-release-version-1",
+  "slug": "",
+  "title": "1.0.0 にする時期",
+  "state": "未確認",
+  "state_date": "2027-01-01",
+  "kind": "先送り",
+  "ask_to": "持ち主",
+  "due": "確認事項が片付いたとき",
+  "origin": "版番号の決め方",
+  "decision": "",
+  "problem": "今は試しながら変えている段階。1.0.0 にすると、使い方を大きく変えないという約束に見える",
+  "current_handling": "0.x のまま版を上げる。持ち主が言うまで 1.0.0 にしない",
+  "options": "",
+  "questions": "",
+  "after_decision": "README に、変えない範囲を書く",
+  "history": "2027-01-01 これまでの検討から登録",
+  "created_at": "2027-01-01",
+  "updated_at": "2027-01-01",
+  "uuid": "6cbd1a73-2245-470f-a955-7bc1e749aa97"
+}

@@ -1,0 +1,23 @@
+{
+  "phase": "000-foundation",
+  "branch": "main",
+  "file_name": "menu-items-for-ci-failure-and-review",
+  "slug": "",
+  "title": "メニューに「CI/CD の失敗を直す」「指摘に対応する」を足すか",
+  "state": "未確認",
+  "state_date": "2027-01-01",
+  "kind": "先送り",
+  "ask_to": "持ち主",
+  "due": "要望が出たとき",
+  "origin": "取り込み依頼を出したあとの流れの検討",
+  "decision": "",
+  "problem": "取り込み依頼のあと、失敗や指摘にどう対応するかがメニューにない。利用者が文章を考える必要がある",
+  "current_handling": "「ざっくり依頼する」から頼める",
+  "options": "2 つとも足す / 1 つにまとめる / 足さない",
+  "questions": "",
+  "after_decision": "menu.json と docs/menu.md を直す",
+  "history": "2027-01-01 これまでの検討から登録",
+  "created_at": "2027-01-01",
+  "updated_at": "2027-01-01",
+  "uuid": "348cbd20-7311-4a5d-bce9-17c2153ddc71"
+}

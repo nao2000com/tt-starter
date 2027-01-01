@@ -1,0 +1,23 @@
+{
+  "phase": "000-foundation",
+  "branch": "main",
+  "file_name": "layered-rules-and-internal-sources",
+  "slug": "",
+  "title": "会社とチームの 2 段のルール、スキルの配布、社内だけの配布元に対応するか",
+  "state": "未確認",
+  "state_date": "2027-01-01",
+  "kind": "先送り",
+  "ask_to": "使っている人",
+  "due": "具体的な要望が出たとき",
+  "origin": "共通ルールでソフトを配る検討（0.20.0）",
+  "decision": "",
+  "problem": "1 つのプロジェクトで使える共通ルールは 1 つ。大きな組織では、会社全体とチームで分けたいことがある",
+  "current_handling": "対応しない。先に作ると、検査と更新の仕組みが複雑になる",
+  "options": "",
+  "questions": "どのルールを誰が管理したいか",
+  "after_decision": "必要になったら仕様書を作る",
+  "history": "2027-01-01 これまでの検討から登録",
+  "created_at": "2027-01-01",
+  "updated_at": "2027-01-01",
+  "uuid": "6b829a7b-24ce-47e5-ae69-7f3178ce392f"
+}

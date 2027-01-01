@@ -1,0 +1,23 @@
+{
+  "phase": "000-foundation",
+  "branch": "main",
+  "file_name": "initial-main-folder-has-crlf-scripts",
+  "slug": "",
+  "title": "作ったばかりのプロジェクトの main フォルダで、スクリプトが動かない",
+  "state": "決着",
+  "state_date": "2027-01-01",
+  "kind": "先送り",
+  "ask_to": "",
+  "due": "次の版",
+  "origin": "tt-starter-dev を作ったときに見つけた（2027-01-01、0.20.0）",
+  "decision": "作成時の最後に、CRLF のファイルを取り出し直す（setup-project.sh）。作成済みのプロジェクトは直らないが、ふだん使うブランチのフォルダは正常",
+  "problem": "tt が取得するファイルの一部は CRLF。git には LF で入るが、最初の作業フォルダには CRLF のまま残る。そのため main のフォルダで scripts/ を実行すると「required file not found」になる。ブランチのフォルダ（work/）は取り出し直すので正常",
+  "current_handling": "ランチャーは main で作業させないため、ふだんの使い方では困らない。困ったら、変更がないことを確かめて main のファイルを取り出し直す",
+  "options": "作成時に取り出し直す（おすすめ） / 取得した直後に改行をそろえる",
+  "questions": "",
+  "after_decision": "manage-projects.sh の create-project を直し、作成直後に CRLF が 0 件であることを試験に加える",
+  "history": "2027-01-01 これまでの検討から登録",
+  "created_at": "2027-01-01",
+  "updated_at": "2027-01-01",
+  "uuid": "c888a8f8-e5d4-427d-9d86-1f4171d84596"
+}

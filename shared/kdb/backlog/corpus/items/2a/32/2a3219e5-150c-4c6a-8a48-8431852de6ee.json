@@ -1,0 +1,23 @@
+{
+  "phase": "000-foundation",
+  "branch": "main",
+  "file_name": "remove-privileged-dev-container",
+  "slug": "",
+  "title": "開発コンテナの特権をなくせるか",
+  "state": "未確認",
+  "state_date": "2027-01-01",
+  "kind": "先送り",
+  "ask_to": "",
+  "due": "1 台を複数人で使う前",
+  "origin": "安全性の見直し",
+  "decision": "",
+  "problem": "コンテナの中で Docker を使うため、特権で動かしている。悪意のあるプログラムは、コンテナの外に影響できる",
+  "current_handling": "1 人 1 台で、信用できるコードだけを扱う前提で使う。限界は説明に書いている",
+  "options": "Sysbox などの分離の仕組み / 人ごとに VM を分ける / Docker を使わないプロジェクトでは外す",
+  "questions": "",
+  "after_decision": "devcontainer.json を直し、作成済みのプロジェクトへ「開発環境を更新」で届くか確かめる",
+  "history": "2027-01-01 これまでの検討から登録",
+  "created_at": "2027-01-01",
+  "updated_at": "2027-01-01",
+  "uuid": "2a3219e5-150c-4c6a-8a48-8431852de6ee"
+}

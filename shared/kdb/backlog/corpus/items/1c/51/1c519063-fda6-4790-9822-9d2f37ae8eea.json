@@ -1,0 +1,23 @@
+{
+  "phase": "000-foundation",
+  "branch": "main",
+  "file_name": "guard-against-ai-merging-to-main",
+  "slug": "",
+  "title": "AI が main へ直接 push やマージをするのを止めるか",
+  "state": "未確認",
+  "state_date": "2027-01-01",
+  "kind": "先送り",
+  "ask_to": "持ち主",
+  "due": "困った例が出たとき",
+  "origin": "マージ後の扱いの検討",
+  "decision": "",
+  "problem": "マージするスキルはないが、技術的には止めていない。GitHub の無料プランの非公開リポジトリでは main を保護できない",
+  "current_handling": "止めていない",
+  "options": "AI のフックで止める / 組織の有料プランか GitLab の保護を使う / 今のまま",
+  "questions": "",
+  "after_decision": ".devcontainer/claude-settings.json に加え、両方の AI で確かめる",
+  "history": "2027-01-01 これまでの検討から登録",
+  "created_at": "2027-01-01",
+  "updated_at": "2027-01-01",
+  "uuid": "1c519063-fda6-4790-9822-9d2f37ae8eea"
+}
