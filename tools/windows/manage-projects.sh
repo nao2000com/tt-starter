@@ -89,7 +89,8 @@ tools() {
 # Worktrees record absolute paths, so use the same path as in the Dev Container.
 in_project() { tools -v "$dir:/workspaces/$project" -w "/workspaces/$project" "$image" "$@"; }
 
-gitlab_api() { tools "$image" timeout 60 glab api --hostname "${gitlab#*://}" "$@"; }
+# --hostname of "glab api" rejects a port, GITLAB_HOST does not.
+gitlab_api() { tools "$image" timeout 60 env GITLAB_HOST="${gitlab#*://}" glab api "$@"; }
 
 # The projects where the AI may work with fewer questions. Kept outside of the projects: it is
 # the choice of one person, and it is written to the container again on every opening.
@@ -254,7 +255,7 @@ merged_requests() {
   url="$(git remote get-url origin)" || return 1
   if [ -n "$TT_GITLAB" ] && [[ "$url" == "$TT_GITLAB"/* ]]; then
     path="${url#"$TT_GITLAB"/}"; path="${path%.git}"
-    timeout 10 glab api --hostname "${TT_GITLAB#*://}" \
+    timeout 10 env GITLAB_HOST="${TT_GITLAB#*://}" glab api \
       "projects/${path//\//%2F}/merge_requests?state=merged&target_branch=main&per_page=100&source_branch=${1//\//%2F}" |
       jq -r '.[] | select(.source_project_id == .target_project_id)
         | "\(.sha) refs/merge-requests/\(.iid)/head \(.merge_commit_sha // .squash_commit_sha // .sha)"'
@@ -272,7 +273,7 @@ main_pipeline() {
   url="$(git remote get-url origin)" || return 1
   if [ -n "$TT_GITLAB" ] && [[ "$url" == "$TT_GITLAB"/* ]]; then
     path="${url#"$TT_GITLAB"/}"; path="${path%.git}"
-    timeout 10 glab api --hostname "${TT_GITLAB#*://}" "projects/${path//\//%2F}/pipelines?ref=main&per_page=100" |
+    timeout 10 env GITLAB_HOST="${TT_GITLAB#*://}" glab api "projects/${path//\//%2F}/pipelines?ref=main&per_page=100" |
       jq -r --arg sha "$1" 'map(select(.source == "push")) | if any(.sha == $sha) then .[0] else empty end
         | [if IN(.status; "success", "skipped") then "ok" elif IN(.status; "failed", "canceled") then "failed" else "running" end, "CI/CD", .web_url] | @tsv'
   else
@@ -462,7 +463,7 @@ report_rules() {
     url="$(gitlab_api "$issues?in=title&per_page=100&search=${rules_commit:0:12}" 2>/dev/null |
       jq_tool -r --arg title "$title" 'map(select(.title == $title)) | .[0].web_url // empty')" || url=
     if [ -n "$url" ]; then echo "issue=$url"; return 0; fi
-    url="$(jq_tool -c '{title, description: .body}' <<<"$text" | tools -i "$image" timeout 60 glab api --hostname "${gitlab#*://}" \
+    url="$(jq_tool -c '{title, description: .body}' <<<"$text" | tools -i "$image" timeout 60 env GITLAB_HOST="${gitlab#*://}" glab api \
       --method POST -H 'Content-Type: application/json' --input - "$issues" 2>/dev/null | jq_tool -er .web_url)" || url=
   else
     url="$(tools "$image" gh api "repos/$rules_repository/issues?state=all&per_page=100" 2>/dev/null |

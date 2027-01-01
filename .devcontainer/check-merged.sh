@@ -21,7 +21,7 @@ requests() {
              (.mergedAt // "1970-01-01T00:00:00Z" | fromdate), "refs/pull/\(.number)/head"] | @tsv';;
     http://*|https://*)
       path="${url#*://}"; host="${path%%/*}"; path="${path#*/}"; path="${path%.git}"
-      timeout 10 glab api --hostname "${host##*@}" \
+      timeout 10 env GITLAB_HOST="${host##*@}" glab api \
         "projects/${path//\//%2F}/merge_requests?target_branch=main&per_page=100&source_branch=${1//\//%2F}" |
         jq -r '.[] | select(.source_project_id == .target_project_id) | select(.state == "opened" or .state == "merged")
           | [.state, .sha // "-", .merge_commit_sha // .squash_commit_sha // "-",
@@ -47,7 +47,7 @@ find_pipeline() {
           | (map(select(.[0] == "failed")) + map(select(.[0] == "running")) + .)[0] // empty | @tsv';;
     http://*|https://*)
       path="${url#*://}"; host="${path%%/*}"; path="${path#*/}"; path="${path%.git}"
-      timeout 10 glab api --hostname "${host##*@}" "projects/${path//\//%2F}/pipelines?ref=main&per_page=100" |
+      timeout 10 env GITLAB_HOST="${host##*@}" glab api "projects/${path//\//%2F}/pipelines?ref=main&per_page=100" |
         jq -r --arg sha "$1" 'map(select(.source == "push")) | if any(.sha == $sha) then .[0] else empty end
           | [if IN(.status; "success", "skipped") then "ok" elif IN(.status; "failed", "canceled") then "failed" else "running" end, "CI/CD", .web_url] | @tsv';;
   esac
