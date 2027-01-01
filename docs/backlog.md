@@ -2,12 +2,11 @@
 
 まだ決めていないことと、確かめていないことです。`scripts/utils/list_backlog.sh` が作るので、直接直しません。
 
-## 残っているもの（11 件）
+## 残っているもの（10 件）
 
 | 事項 | 種類 | 状態 | いつまでに |
 | --- | --- | --- | --- |
 | [tt-starter の変更を自動で検査するか](#automatic-checks-for-tt-starter) | 先送り | 未確認 | ほかの人の変更を受け取る前 |
-| [GitLab の URL にポート番号があると、ログインできない](#gitlab-url-with-port-cannot-log-in) | 先送り | 未確認 | 使う人がいたとき、または次の版 |
 | [AI が main へ直接 push やマージをするのを止めるか](#guard-against-ai-merging-to-main) | 先送り | 未確認 | 困った例が出たとき |
 | [作業の途中で、動かす場所を PC からサーバーへ移せるようにするか](#handoff-work-to-remote-machine) | 先送り | 未確認 | 試験のあと |
 | [会社とチームの 2 段のルール、スキルの配布、社内だけの配布元に対応するか](#layered-rules-and-internal-sources) | 先送り | 未確認 | 具体的な要望が出たとき |
@@ -18,10 +17,11 @@
 | [マージ後に AI を止める仕組みを、VS Code の画面で確かめていない](#verify-merged-guard-in-ai-panels) | 確認事項 | 未確認 | 1.0.0 の前 |
 | [会社の PC、通信を検査するネットワーク、本物の GitLab での確認](#verify-on-company-network-and-gitlab) | 確認事項 | 未確認 | 1.0.0 の前 |
 
-## 終わったもの（2 件）
+## 終わったもの（3 件）
 
 | 事項 | 種類 | 状態 | いつまでに |
 | --- | --- | --- | --- |
+| [GitLab の URL にポート番号があると、ログインできない](#gitlab-url-with-port-cannot-log-in) | 先送り | 決着 | 使う人がいたとき、または次の版 |
 | [作ったばかりのプロジェクトの main フォルダで、スクリプトが動かない](#initial-main-folder-has-crlf-scripts) | 先送り | 決着 | 次の版 |
 | [本物の GitHub で、共通ルールを通しで確かめていない](#verify-with-real-github-end-to-end) | 確認事項 | 決着 | 1.0.0 の前 |
 
@@ -37,17 +37,6 @@
 - **決まったらすること**: tt-starter に自動検査を加え、CONTRIBUTING.md に書く
 - **出どころ**: 改善案の一覧
 - **番号**: `backlog:72828ae6-04a2-43b1-b85b-1d1b14d66bfa`
-
-<a id="gitlab-url-with-port-cannot-log-in"></a>
-
-### GitLab の URL にポート番号があると、ログインできない
-
-- **問題**: http://gitlab.example.com:8929 のような URL は、設定はできるが、正しいトークンでもログインに失敗する。glab api の --hostname が、ポート番号付きの名前を受け付けないため（invalid hostname）。画面には原因が出ない
-- **今の扱い**: ポート番号のない URL だけで使える
-- **選択肢**: glab に渡す方法を変える（環境変数 GITLAB_HOST など） / 設定するときに断り、理由を示す
-- **決まったらすること**: manage-projects.sh の glab を呼ぶ所と、共通ルールの課題の作成、開発コンテナの中の確認も直し、使い捨ての GitLab をポート番号付きで動かして試す
-- **出どころ**: 使い捨ての GitLab での試験（2027-01-01、0.20.0）
-- **番号**: `backlog:c80542d5-9d24-41d5-a3a1-e0ed2c8b5e8a`
 
 <a id="guard-against-ai-merging-to-main"></a>
 
@@ -147,6 +136,18 @@
 - **決まったらすること**: 直した内容を docs/launcher.md の困ったときに加える
 - **出どころ**: 0.14.0 より後の会社向けの対応
 - **番号**: `backlog:c2d10d9c-c610-465a-88b4-a0f69d06da2e`
+
+<a id="gitlab-url-with-port-cannot-log-in"></a>
+
+### GitLab の URL にポート番号があると、ログインできない
+
+- **問題**: http://gitlab.example.com:8929 のような URL は、設定はできるが、正しいトークンでもログインに失敗する。glab api の --hostname が、ポート番号付きの名前を受け付けないため（invalid hostname）。画面には原因が出ない
+- **今の扱い**: ポート番号のない URL だけで使える
+- **選択肢**: glab に渡す方法を変える（環境変数 GITLAB_HOST など） / 設定するときに断り、理由を示す
+- **決まったらすること**: manage-projects.sh の glab を呼ぶ所と、共通ルールの課題の作成、開発コンテナの中の確認も直し、使い捨ての GitLab をポート番号付きで動かして試す
+- **結論**: 2027-01-01 の 0.20.1 で、glab api に環境変数 GITLAB_HOST で渡すように直した。ポート番号付きの使い捨ての GitLab で、ログイン、作成、取り込み依頼、マージ後の片付け、共通ルールの更新と停止、課題の作成、削除までを、ランチャーの画面からも確かめた
+- **出どころ**: 使い捨ての GitLab での試験（2027-01-01、0.20.0）
+- **番号**: `backlog:c80542d5-9d24-41d5-a3a1-e0ed2c8b5e8a`
 
 <a id="initial-main-folder-has-crlf-scripts"></a>
 

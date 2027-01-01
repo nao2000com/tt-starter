@@ -33,3 +33,9 @@ source_event_ids: []
 ## GitLab は手元で試せる
 
 - 使い捨ての GitLab CE を Docker で立てると、証明書、権限、入れ子のグループまで試せる。メモリは約 4 GB。`glab` の細かい動きは、実物で確かめる。
+
+## GitLab の URL にポート番号があるとき
+
+- `glab api --hostname` は、`gitlab.example.com:8929` のような名前を断る（invalid hostname）。環境変数 `GITLAB_HOST` なら受け付けるので、`glab api` にはこれで渡す。
+- `glab auth login --hostname` と `glab config --host`、git の認証は、ポート番号付きでも動く。
+- 使い捨ての GitLab は、`external_url` にポート番号を付けた形でも試す。付けないと、この不具合は見つからない。
